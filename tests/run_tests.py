@@ -79,7 +79,8 @@ GUARD_SCRIPTS = (("input_guards", "all guards raise"),
                  ("compare_guards", "all comparator verdicts as expected"),
                  ("message_guards", "console notes and search diagnostics "
                   "as expected"),
-                 ("sfbz_roundtrip", ".sfbz container == text output"))
+                 ("sfbz_roundtrip", ".sfbz container == text output"),
+                 ("parallel_guards", "all parallel guards passed"))
 
 
 def _field(v, strings):
