@@ -46,6 +46,8 @@ PySFBox implements the corrected physics instead.
 ```bash
 pysfbox my_input.in                 # writes my_input.kal / my_input.pro
 pysfbox a.in b.in c.in              # several files, ONE process
+pysfbox -j a.in b.in c.in           # several files in parallel processes
+pysfbox -j8 a.in b.in c.in          # ... on exactly 8 worker processes
 pysfbox -h                          # short usage message
 ```
 
@@ -56,6 +58,26 @@ source checkout without installing, `python -m pysfbox` is the same runner.)
   name with `.kal` / `.pro`), exactly as Namics does.
 - Passing **several files runs them in one process** (`for path in args: run_file(path)`),
   each announced with `== <path>`.
+- **`-j[N]` runs independent files in parallel**, one file per worker process
+  (each writes its own `.kal`/`.pro`, byte-identical to a run on its own). A
+  bare `-j` uses every CPU of a Slurm allocation (`SLURM_CPUS_PER_TASK`, else
+  a single-valued `SLURM_JOB_CPUS_PER_NODE`; never more than the CPUs the
+  process is bound to) and otherwise the CPUs this
+  process may run on (Linux affinity, else the CPU count) minus one, leaving a
+  core free on a personal machine; one stderr line says how many workers run
+  and where the number came from. A failing file is reported and the others
+  run on; a worker process that dies (killed, out of memory) fails the files
+  not yet finished instead of hanging the run (exit status 1 either way).
+  `-j0` or a non-number exits with status 2. Workers are fresh processes (`spawn`) with
+  one BLAS/OpenMP thread each (`OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`,
+  `MKL_NUM_THREADS`, `VECLIB_MAXIMUM_THREADS`, `NUMEXPR_NUM_THREADS` set to 1
+  unless you set them yourself), so N workers do not start N × cores threads.
+- **On a cluster** run one Slurm job that asks for many CPUs and passes all
+  files to one `-j` (`#SBATCH --cpus-per-task=32` + `pysfbox -j *.in`) rather
+  than one tiny job per file: the scheduler overhead and the per-process start
+  disappear, and `-j` fills exactly the allocation. Use a job array only for
+  sets too large for one node, each array task running `-j` on its share of
+  the files.
 
 ### The input file
 

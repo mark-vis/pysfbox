@@ -243,6 +243,7 @@ roadmap for extensions:
 | `system.py` | residual, masks, observables, solver cascade, initial guesses | `system.cpp`, `solve_scf.cpp` |
 | `sfnewton.py` | pseudohessian quasi-Newton (licensed translation) | `sfnewton.cpp` |
 | `progress.py` | live one-line solver status on stderr (interactive terminals only) | — |
+| `parallel.py` | the `-j` process pool: Slurm/affinity-aware worker count, `spawn` workers with one BLAS thread each | — |
 | `output.py`, `runner.py` | .kal/.pro writers, start/var loops, search | `output.cpp`, `namics.cpp`, `variate.cpp` |
 
 Examples: new output properties = extend the tables in `System.get_value` /
@@ -279,6 +280,32 @@ matches the compiled Namics output: typical single problems solve in seconds,
 the stiffest shipped case (`homopolymer_adsorption.in`, N = 10000, chi_Si = −6)
 in a few minutes. For throughput-bound parameter sweeps, the same input files
 run unchanged on the compiled Namics — compatibility works in both directions.
+
+### Running many files, and on a cluster
+
+Independent inputs (ladders, parameter grids, many particles) parallelise
+across processes with `-j`: each file runs in its own worker and writes its
+own `.kal`/`.pro`, identical to a run on its own. On a Slurm cluster, submit
+ONE job that asks for many CPUs and hands all files to one `-j`, instead of
+one tiny job per file:
+
+```bash
+#!/bin/bash
+#SBATCH --cpus-per-task=32
+#SBATCH --time=04:00:00
+pysfbox -j *.in    # 32 workers: a bare -j fills the allocation
+```
+
+A bare `-j` counts the CPUs of the job's allocation (`SLURM_CPUS_PER_TASK`,
+capped by the CPUs the process is bound to), not the whole node, and outside
+Slurm the CPUs available minus one (a core stays free on your own machine);
+one stderr line reports the number and its source. A worker killed by the
+scheduler's memory limit fails the files it had not finished instead of
+hanging the job until its wall time. Workers are fresh `spawn` processes with
+one BLAS/OpenMP thread each (unless you set `OMP_NUM_THREADS` and friends
+yourself), so the cores are not oversubscribed. Use a job array only for sets
+too large for one node, with each array task running `-j` on its share of the
+files.
 
 ## Caveats for quantitative use
 
