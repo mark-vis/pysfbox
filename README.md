@@ -107,6 +107,24 @@ byte for byte. Details: REFERENCE.md, "The `.sfbz` container"; module
   `@dend(X,(A)200(G)1,5)`, combs `@comb((B)10;B,(A)25,(B)9,100;(B)1)`, and
   group-repeat sugar `(C)12((O)1(C)2)5(O)1`, on any 1-gradient geometry;
   `freedom` free (`phibulk`), restricted (`n` or `theta`), solvent.
+- **Polydispersity** (PySFBox extension): `mol : X : dispersity : 1.3`
+  distributes the length of a linear chain's largest block and solves the
+  whole length distribution in ONE forward + ONE backward pass (cost
+  independent of the distribution width), on any 1-gradient geometry.
+  Distributions `schulz_zimm` (default), `lognormal`, `normal`, `poisson`,
+  `flory` (`mol : X : distribution`), with an optional fixed prefix (a
+  pinned graft segment) and a single terminal segment, e.g.
+  `(X)1(A)20(end)1`. All three amount modes: grafted restricted brushes,
+  θ-specified floating restricted chains (implied per-length bulk), and
+  free chains (`phibulk`). Validated against explicit per-length
+  enumeration to ~1e-13 and against the compiled Namics with the lengths
+  enumerated as separate molecules. Outputs: realized moments
+  `Mn`/`Mw`/`Mz`/`PDI` and the system/bulk sides `Mn_sys`, `Mw_bulk`, … on
+  `kal : mol`, per-length profiles `pro : mol : X : phi-<n>`, and the
+  distribution itself as a `.dist` file (`dist : mol : X : f`). F, Ω and μ
+  are the exact length-mixture values (a free polydisperse molecule's own
+  μ/n/GN and F print NiN with a note). Details: REFERENCE.md,
+  "Polydispersity"; examples `tests/poly_*.in`.
 - **search / super-iteration**: `var : mol-X : search : theta` (or `n` /
   `phibulk`) paired with a target — `var : sys-NN : grand_potential : 0`,
   `... : free_energy : V`, or `var : mol-Y : mu / theta / n / phibulk : V` —
@@ -205,10 +223,10 @@ byte for byte. Details: REFERENCE.md, "The `.sfbz` container"; module
   `sys : NN : X : F-water-Na-Cl`, as in Namics), iterations, residual; `lat`
   n_layers / volume; `mol` theta, theta_exc, phibulk, Mu/mu (chemical
   potential), mu-STATE, n, N, chainlength, GN, phiM, phiMax, phiMin,
-  `<alias>-value`; `mon` theta, theta_exc, phibulk, chi_X,
+  Mn/Mw/Mz/PDI (+ `_sys`/`_bulk`), `<alias>-value`; `mon` theta, theta_exc, phibulk, chi_X,
   1st_M_phi_z, 2nd_M_phi_z, RMS, fluctuations, and per-state
   alphabulk_S / valence_S / phibulk_S / theta_S / theta_exc_S. Profiles
-  (`pro`): `mol : X : phi`, `mon : X : phi`, `mon : X : u`,
+  (`pro`): `mol : X : phi`, `mol : X : phi-<n>`, `mon : X : phi`, `mon : X : u`,
   `mon : X : phi-S / alpha-S / u-S`, `sys : X : alpha / psi / q`.
 
 ## Beyond this release
@@ -222,8 +240,8 @@ architectures, initial-guess files, and mesodyn/cleng/teng/micro/bate calculatio
 The **one-gradient** path (planar / cylindrical / spherical, including
 `FJC_choices` refinement) covers the full feature set above. The **two- and
 three-gradient** lattices — 2D flat, 2D cylindrical (r,z), 3D flat, as in
-Namics — currently cover neutral linear chains on `simple_cubic`; charged and
-branched systems there need `gradients : 1`. Curved fixed-potential
+Namics — currently cover neutral linear chains on `simple_cubic`; charged,
+branched and polydisperse systems there need `gradients : 1`. Curved fixed-potential
 electrodes, and fixed-potential electrodes at `FJC_choices > 3`, raise.
 For weak charges, unbalanced reactions and states on frozen monomers are
 rejected (the latter also in Namics).
@@ -238,7 +256,7 @@ roadmap for extensions:
 | `inputreader.py` | input parsing, alias, var | `input.cpp` |
 | `lattice.py` | 1-gradient geometry, ghost layers, site averages, moments | `lattice.cpp`, `LGrad1.cpp` |
 | `latticend.py` | 2- and 3-gradient finite-volume lattice | `LGrad2.cpp`, `LGrad3.cpp` |
-| `model.py` | segments, molecules (linear + branched trees), renormalised propagators | `segment.cpp`, `molecule.cpp`, `mol_linear.cpp`, `mol_branched.cpp`, `mol_comb.cpp`, `mol_dendrimer.cpp` |
+| `model.py` | segments, molecules (linear + branched trees), renormalised propagators, one-pass polydispersity | `segment.cpp`, `molecule.cpp`, `mol_linear.cpp`, `mol_branched.cpp`, `mol_comb.cpp`, `mol_dendrimer.cpp` |
 | `reactions.py` | internal states, reactions, bulk ionisation solve | `state.cpp`, `reaction.cpp` |
 | `system.py` | residual, masks, observables, solver cascade, initial guesses | `system.cpp`, `solve_scf.cpp` |
 | `sfnewton.py` | pseudohessian quasi-Newton (licensed translation) | `sfnewton.cpp` |

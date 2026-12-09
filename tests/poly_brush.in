@@ -1,0 +1,42 @@
+// Polydisperse grafted brush, PySFBox one-pass form: backbone length
+// Schulz-Zimm distributed (PDI = 1.5, number-average block length 50),
+// grafted through a pinned X segment. Theta solvent (chi_AW = 0.5).
+// Reference cross-validated 3-way (one-pass vs enumeration vs compiled
+// Namics: 5e-15 / 3e-9; the enumeration spells out the SAME
+// distribution as one mol block per chain length, which runs in both
+// Namics and PySFBox).
+lat : flat : n_layers : 60
+lat : flat : geometry : flat
+lat : flat : lattice_type : hexagonal
+lat : flat : lowerbound : surface
+lat : flat : upperbound : mirror
+
+mon : S : freedom : frozen
+mon : S : frozen_range : lowerbound
+mon : W : freedom : free
+mon : A : freedom : free
+mon : X : freedom : pinned
+mon : X : pinned_range : firstlayer
+
+mon : A : chi_W : 0.5
+
+mol : brush : composition : (X)1(A)50
+mol : brush : freedom : restricted
+mol : brush : theta : 5
+mol : brush : dispersity : 1.5
+
+mol : water : freedom : solvent
+mol : water : composition : (W)1
+
+newton : isaac : method : pseudohessian
+newton : isaac : tolerance : 1e-8
+newton : isaac : iterationlimit : 10000
+
+output : kal : append : false
+kal : mon : A : theta
+kal : mon : X : theta
+output : pro : append : false
+pro : mon : A : phi
+pro : mon : X : phi
+pro : mon : W : phi
+start

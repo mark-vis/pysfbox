@@ -1,0 +1,62 @@
+// Distribution-zoo regression (30 Jul 2026): the four new length
+// distributions (`mol : X : distribution : ...`) on the SAME restricted
+// grafted brush, one start each -- lognormal, normal (truncated Gaussian,
+// realized moments shifted by the n >= 1 cut and reported honestly),
+// poisson (PDI determined ~ 1 + 1/Mn, no dispersity parameter), flory
+// (most-probable, PDI -> 2). Schulz-Zimm remains the default when only
+// `dispersity` is given (existing inputs bit-identical; suite guards
+// poly_brush.in unchanged). VALIDATED at creation: generator moments vs
+// closed forms (poisson exact to 5 digits; window-clip and truncation
+// shifts reported via the kal Mn/Mw/PDI realized moments -- see the
+// analytic table in tests/poly_free_anchors.py's header run);
+// phi-<n> superposition == one-pass at 1e-15 for all four kinds
+// (restricted machinery unchanged, only the f-generator differs).
+// The flory row's kal Mn/PDI (40.85 / 1.908 for the whole chain incl. the
+// G graft; block 39.85 / 1.954 vs the unclipped 40 / 1.975) are the
+// window-CLIPPED values (6*Mn+60 = 300; the run prints the window warning
+// since 28 Oct 2026, review #46), so a change of the window shows up here
+// as an intended diff.
+lat : NN : n_layers : 50
+lat : NN : geometry : planar
+lat : NN : lowerbound : surface
+
+mon : S : freedom : frozen
+mon : S : frozen_range : lowerbound
+mon : G : freedom : pinned
+mon : G : pinned_range : 1;1
+mon : A : freedom : free
+mon : A : chi_W : 0.4
+mon : W : freedom : free
+
+mol : brush : composition : (G)1(A)40
+mol : brush : freedom : restricted
+mol : brush : theta : 6
+mol : brush : dispersity : 1.4
+mol : brush : distribution : lognormal
+
+mol : W : composition : (W)1
+mol : W : freedom : solvent
+
+newton : n : tolerance : 1e-8
+
+output : kal : append : false
+kal : mol : brush : theta
+kal : mol : brush : Mn
+kal : mol : brush : Mw
+kal : mol : brush : PDI
+kal : mon : A : 1st_M_phi_z
+kal : sys : NN : free_energy
+
+start
+
+mol : brush : distribution : normal
+
+start
+
+mol : brush : distribution : poisson
+
+start
+
+mol : brush : distribution : flory
+
+start

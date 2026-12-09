@@ -740,8 +740,11 @@ an unknown monomer raises `mol <name>: unknown mon '<mon>'`.
 | `freedom` | `free`, `restricted`, `solvent`, `neutralizer` | — (required) | how the amount is fixed (see below) |
 | `phibulk` | real in [0, 1] | — (required for `free`) | bulk volume fraction (used by `free`) |
 | `theta` | real ≥ 0 | `n * N` (`restricted` needs `theta` or `n`) | total amount ∑<sub>z</sub>L(z)φ(z) (used by `restricted`) |
-| `n` | real ≥ 0 | `0.0` | number of chains; only sets the `theta` default (`theta = n·N`) |
+| `n` | real ≥ 0 | `0.0` | number of chains; only sets the `theta` default (`theta = n·N`, N the realized number-average length M<sub>n</sub> for a polydisperse molecule) |
 | `ring` | `true`/`false` | `false` | ring topology — **raises** `NotImplementedError` if true |
+| `dispersity` | real ≥ 1 | `1.0` | one-pass polydispersity PDI = M<sub>w</sub>/M<sub>n</sub> of the largest block (see Polydispersity below) |
+| `distribution` | `schulz_zimm`, `lognormal`, `normal`/`gaussian`, `poisson`, `flory` | `schulz_zimm` | the length-distribution family (see Polydispersity below); `poisson`/`flory` have a determined PDI and make the chain polydisperse by the keyword alone |
+| `tail_tolerance` | real in (0, 1) | — (window 6·M<sub>n</sub>+60) | size the length window so at most this fraction of the distributed block's WEIGHT lies beyond it (e.g. `1e-8`); for fat tails (PDI → 2), see Polydispersity below |
 
 `N` is the total number of segments in the chain (the sum over the composition).
 Whitespace inside a composition is ignored, and the `#X#` alias mechanism is
@@ -752,7 +755,7 @@ expanded before parsing (e.g. `composition : (X)1(A)#N#(G)1`).
 | freedom | amount fixed by | notes |
 |---|---|---|
 | `free` | `phibulk` | bulk-equilibrium chain; density normalised so far-field φ = `phibulk` |
-| `restricted` | `theta` (or `n`) | fixed total amount in the box; required for grafted/pinned chains |
+| `restricted` | `theta` (or `n`) | fixed total amount in the box; required for grafted/pinned chains. A restricted molecule without a pin floats and carries an implied bulk θ/GN (polydisperse: Σθ<sub>n</sub>/GN<sub>n</sub> per length) |
 | `solvent` | (computed) | fills the remaining volume: φbulk<sub>solvent</sub> = 1 − ∑(others). **Exactly one** required, else `ValueError`. |
 | `neutralizer` | (computed) | bulk fraction set by electroneutrality; **requires a charged system** and there may be **at most one** |
 
@@ -840,6 +843,161 @@ supported (supported generators: @dend, @comb)`.
 
 **Ring molecules** (`mol : X : ring : true`) change the propagator topology and
 are **not supported** in PySFBox (raises) — use the C++ Namics.
+
+### Polydispersity — `dispersity` / `distribution`
+
+`mol : <name> : dispersity : <PDI>` (PDI = M<sub>w</sub>/M<sub>n</sub> > 1)
+distributes the length of the **largest block** and solves the whole length
+distribution in ONE forward + ONE backward pass (cost independent of the
+distribution width; it scales with the longest retained chain).
+`dispersity : 1.0` (default) is the ordinary monodisperse path, bit-for-bit
+unchanged. Validated against component-by-component enumeration (one
+monodisperse molecule per chain length) to ~1e-13 for a grafted brush and
+~1e-15 for free and floating chains, and for a grafted brush against the
+compiled Namics with the lengths enumerated as separate `mol` blocks.
+Polydispersity is a PySFBox extension (Namics has no `dispersity`).
+
+```
+mol : brush : composition : (X)1(A)50
+mol : brush : freedom : restricted
+mol : brush : theta : 5
+mol : brush : dispersity : 1.5
+```
+
+**Distribution family.** `mol : <name> : distribution : <kind>` selects the
+number distribution; the default `schulz_zimm` applies whenever only
+`dispersity` is given.
+
+| kind | parameters | notes |
+|---|---|---|
+| `schulz_zimm` (aliases `sz`, `schulz-zimm`) | M<sub>n</sub> + `dispersity` | the default; gamma parametrization, exact in both moments before integer discretization |
+| `lognormal` (`log-normal`) | M<sub>n</sub> + `dispersity` | σ² = ln PDI; exact before integer truncation; HEAVIER tail than SZ at equal PDI, so the window-clip warning fires sooner |
+| `normal` (`gaussian`) | M<sub>n</sub> + `dispersity` | truncated Gaussian, σ = M<sub>n</sub>·√(PDI−1), cut at n ≥ 1 and renormalised — the cut shifts the realized moments up (reported in kal `Mn`/`Mw`/`PDI`) |
+| `poisson` | M<sub>n</sub> only | living/anionic polymerization; the PDI is DETERMINED (≈ 1 + 1/M<sub>n</sub>) — a declared `dispersity` is warned about and ignored |
+| `flory` | M<sub>n</sub> only | most-probable/step-growth, PDI → 2 (the SZ k = 1 member); a declared `dispersity` is warned about and ignored |
+
+`poisson` and `flory` are defined by their mean alone, so on a support that
+starts above length 1 they keep the declared M<sub>n</sub>: a polydisperse
+chain with no prefix (`(A)10`, `(A)10(X)1`) distributes block lengths ≥ 2
+(one segment seeds the propagation), and the distribution is generated on
+n − 1 ≥ 1 with mean M<sub>n</sub> − 1 and shifted up. So `(A)10`,
+`(A)10(X)1` and `(X)1(A)10` realize the same block M<sub>n</sub> 10. The PDI
+on lengths ≥ 2 is then smaller than the documented one (flory (A)10: 1.72
+instead of 1.90), and the moment note below says so. The kinds with a
+`dispersity` keep the cut + renormalisation on lengths ≥ 2 (a shift cannot
+meet both declared moments): Schulz–Zimm (A)5 at PDI 1.5 realizes block
+M<sub>n</sub> 5.56 and PDI 1.37, reported by the note.
+
+The declared block length is the distribution's **number average
+M<sub>n</sub>**, and `dispersity` its M<sub>w</sub>/M<sub>n</sub>. On whole
+block lengths the realized moments differ from the continuous values by the
+discretization, which matters only near PDI 2: at PDI 1.98 and block
+M<sub>n</sub> 50 the unclipped distribution has PDI 1.962 and M<sub>n</sub>
+50.46. A `note:` reports any such shift above 0.1 % that is not the
+window's (also the n ≥ 1 cut of a broad `normal`), for every kind and in
+M<sub>n</sub> as well as in the PDI.
+
+**Support window / clipping.** The distribution is evaluated on block
+lengths 1 … **6·M<sub>n</sub> + 60** only (then lengths below 1e-7 × max f
+are pruned): the propagation cost scales with the longest retained chain,
+so the window is an accuracy-vs-cost dial. For PDI ≤ ~1.5 the clipped tail
+is ~e⁻¹² of the mass. For **fat distributions (PDI → 2)** the tail beyond
+6·M<sub>n</sub> still carries disproportionate *weight*, so a declared PDI
+2.0 **realizes ~1.95** at block M<sub>n</sub> 50. A runtime warning fires
+for every kind when the realized PDI falls more than 0.1 % below the kind's
+own unclipped PDI, and the kal `Mn`/`Mw`/`PDI` columns plus the `.dist` file
+always report the distribution *actually used*. For the full tail set
+`mol : X : tail_tolerance : 1e-8`: the window is then sized so that at most
+that fraction of the distributed block's weight Σ m f(m) lies beyond it, and
+the 1e-7 support prune is skipped (Schulz–Zimm PDI 2 needs 21.5·M<sub>n</sub>
+at 1e-8; regression `tests/poly_tail_tolerance.in`). The PDI applies to the
+*distributed block*; with a fixed prefix attached the whole chain's
+M<sub>w</sub>/M<sub>n</sub> is slightly smaller than declared. The reported
+`N` is the realized number-average length.
+
+**Modes and limits** (each unsupported case raises `NotImplementedError`):
+
+- **Grafted restricted** — a pinned graft block before the distributed
+  block, e.g. `(X)1(A)N` with X `pinned`; θ fixes the amount (σ = θ/M<sub>n</sub>
+  chains per site). Several grafted populations, each with its own
+  distribution, may share the surface (one `mol` block each).
+- **Floating restricted (θ-specified)** — a restricted polydisperse
+  molecule without a pin: the total amount θ is specified (canonical
+  ensemble — micelles, canonical adsorption) and the reservoir follows: the
+  implied bulk is the per-length sum φ<sub>b</sub> = Σ<sub>n</sub>
+  θ<sub>n</sub>/GN<sub>n</sub>, evaluated from the same one-pass stem as the
+  density. The kal `phibulk` column reports it, and the bulk species
+  references use the field-dependent bulk composition (short chains enrich
+  in the reservoir of an adsorbing system), also for the bulk charge of a
+  charged floating chain. Regressions `tests/poly_floating.in`,
+  `tests/poly_floating_charged.in`; it also works as a `delta_molecules`
+  member (`tests/delta_poly.in`; `phi_ratio : critical_ratio` raises for a
+  polydisperse delta molecule — declare the ratio as a number).
+- **Free** — the bulk is an equilibrium mixture with chain number density
+  c = φ<sub>b</sub>/M<sub>n</sub>; `phibulk` declares the BULK distribution
+  (regression `tests/poly_free.in`). Other freedoms raise.
+- A polydisperse **homopolymer** (`(A)100`, no prefix) works free and
+  floating restricted: the declared distribution applies to the whole
+  block. A block + single tail without a prefix, `(A)50(X)1`, is the same
+  molecule as `(X)1(A)50`. A distributed block of length 1 at the chain
+  start raises.
+- The distributed block is the **largest block**; any prefix before it is
+  fixed, and at most **one** terminal segment may follow it (e.g. a
+  distinct end group, `(X)1(A)20(end)1`; a multi-segment tail raises).
+- Not supported on **branched** molecules, and only on 1-gradient lattices
+  (`gradients : 2`/`3` raise).
+
+**SYSTEM vs BULK distributions.** A polydisperse molecule has two length
+distributions: what is **in the system** (θ<sub>n</sub> = ΣLφ<sub>n</sub>)
+and what is **in the bulk/reservoir** (φ<sub>b,n</sub>). The input declares
+ONE side — `restricted` the system side, `free` the bulk side — and
+fractionation makes the other differ: an adsorbing system enriches in long
+chains, while at χ = 0 a wall still *entropically depletes* long chains.
+The other side follows from the per-length partition functions
+GN<sub>n</sub> of the same forward stem: θ<sub>n</sub> =
+c·f(n)·n·GN<sub>n</sub> (free) and φ<sub>b,n</sub> =
+θ<sub>n</sub>/GN<sub>n</sub> (restricted). For a **grafted** restricted
+molecule (kal `phibulk` 0) the bulk columns give the length distribution of
+the reservoir that would be in exchange equilibrium with the brush through
+a length-independent anchoring free energy (a stretched brush rejects long
+chains, so that reservoir is enriched in them); only the normalised
+distribution is defined there. Outputs: kal `Mn_sys`/`Mw_sys`/`PDI_sys` and
+`Mn_bulk`/`Mw_bulk`/`PDI_bulk` (plain `Mn`/`Mw`/`Mz`/`PDI` are the
+DECLARED-side realized moments), the `.dist` columns
+`f_sys w_sys f_bulk w_bulk`, and the per-length profiles
+`pro : mol : X : phi-<n>`.
+
+**Thermodynamics.** Each chain length is its own restricted species, so the
+translational free energy is Σ<sub>n</sub> n<sub>n</sub>
+ln(θ<sub>n</sub>/GN<sub>n</sub>) and the molecule's `mu` is the number
+average of the per-length μ<sub>n</sub>. Both come from one exact effective
+partition function, which the kal column `GN` reports for restricted
+polydisperse molecules (F = Ω + Σnμ holds to ~1e-8, dF/dn = μ to the
+finite-difference accuracy, and F, Ω and μ match the explicit per-length
+enumeration to ~1e-7; `tests/poly_thermo_identities.py`). The χ terms
+of `mu` and the intramolecular χ reference of F use the REALIZED composition
+(the number average of each type's count over the length distribution, and
+for the quadratic term the average of c<sub>j</sub>c<sub>k</sub>/n; guard
+`tests/poly_mu_composition.in`). The translational term of the Ω density
+is booked per chain length, −Σ<sub>n</sub> (φ<sub>n</sub>(z) −
+φ<sub>b,n</sub>)/n, so `grand_potential_density` (and `Laplace_pressure`,
+which reads it) is right site by site where the local length distribution
+differs from the sample's (two-phase boxes, stratified brushes;
+`tests/poly_twophase_coex.in`, `tests/poly_omega_density.py`). Known gap: a
+**free** polydisperse molecule uses the placeholder `GN` = 1 (each length is
+its own species at its own bulk density, so no single number makes F and μ
+exact). The columns built on it print NiN with a one-time note: `mol : X :
+mu` (`Mu`, `MU`, `mu-…`), `mol : X : n` and `mol : X : GN` of that
+molecule, and, whenever such a molecule is in the system, `sys :
+free_energy` (`free_energy(po)`) and the `pro : sys : free_energy_density`
+profile; searches on those targets raise. `grand_potential`, θ, profiles
+and the μ of every other molecule are exact. For exact F and μ declare the
+molecule restricted.
+
+Anchors: `tests/poly_free_anchors.py` (free chains, the generators, the
+window warning), `tests/poly_floating_anchors.py` (floating restricted,
+incl. a charged per-length enumeration and the free/restricted duality),
+`tests/poly_thermo_identities.py`, `tests/poly_omega_density.py`.
 
 ### See also
 
@@ -1435,12 +1593,16 @@ Types: `int` → `%d`, `real` → `%.16e`, `string` → printed bare (like Namic
 | `state` | `valence` | real | state valence (charge) |
 | `mol` | `theta` | real | total amount Σ L·φ of the molecule |
 | `mol` | `theta_exc` | real | excess amount θ − (Σ L)·φ_bulk |
-| `mol` | `phibulk` | real | bulk volume fraction |
-| `mol` | `Mu`, `MU`, `mu` | real | chemical potential μ. An ABSENT molecule (free with `phibulk : 0`, restricted with θ = 0) prints `-inf` (ln 0), as in Namics; a present molecule whose ln G_N is not finite prints NiN with a note. The characteristic function `sys : X` skips an absent molecule's n·μ term (it is 0), and a `mu` search target refuses a probe on an absent molecule |
+| `mol` | `Mn`, `Mw`, `Mz` | real | **realized** whole-chain length moments — for a polydisperse molecule computed from the actual discrete distribution (truncation shows up; the fixed prefix is included), monodisperse: all = N. PySFBox extension |
+| `mol` | `PDI` | real | realized whole-chain M<sub>w</sub>/M<sub>n</sub> (slightly below the declared block `dispersity` when a fixed prefix exists). PySFBox extension |
+| `mol` | `Mn_sys`, `Mw_sys`, `PDI_sys` | real | realized moments of the SYSTEM length distribution of a polydisperse molecule (θ<sub>n</sub>; see SYSTEM vs BULK distributions); monodisperse: N. PySFBox extension |
+| `mol` | `Mn_bulk`, `Mw_bulk`, `PDI_bulk` | real | realized moments of the BULK (reservoir) length distribution (φ<sub>b,n</sub>); monodisperse: N. PySFBox extension |
+| `mol` | `phibulk` | real | bulk volume fraction (for a floating restricted molecule the implied bulk θ/GN, per length for a polydisperse one) |
+| `mol` | `Mu`, `MU`, `mu` | real | chemical potential μ (for a polydisperse molecule the number average of the per-length μ<sub>n</sub>; NiN with a note for a FREE polydisperse molecule, see Polydispersity). An ABSENT molecule (free with `phibulk : 0`, restricted with θ = 0) prints `-inf` (ln 0), as in Namics; a present molecule whose ln G_N is not finite prints NiN with a note. The characteristic function `sys : X` skips an absent molecule's n·μ term (it is 0), and a `mu` search target refuses a probe on an absent molecule |
 | `mol` | `mu-<state>` | real | per-state μ = μ + ln(α_bulk,state), for chain-length-1 molecules only |
-| `mol` | `n` | real | number of molecules θ/N |
-| `mol` | `N`, `chainlength` | int | chain length (segments) |
-| `mol` | `GN` | real | single-chain partition function G_N (exact up to the double range; `inf` with a warning beyond it — μ and θ use ln G_N and stay exact) |
+| `mol` | `n` | real | number of molecules θ/N (N the realized M<sub>n</sub> for a polydisperse molecule; NiN with a note for a FREE polydisperse molecule, see Polydispersity) |
+| `mol` | `N`, `chainlength` | int | chain length (segments); for a polydisperse molecule the realized number-average length (a real) |
+| `mol` | `GN` | real | single-chain partition function G_N (exact up to the double range; `inf` with a warning beyond it — μ and θ use ln G_N and stay exact). For a restricted polydisperse molecule the exact effective G_N of the length mixture; NiN with a note for a FREE polydisperse molecule (see Polydispersity) |
 | `mol` | `phiMax` | real | max φ over the free interior sites (frozen sites excluded) |
 | `mol` | `phiMin` | real | min φ over the free interior sites (frozen sites excluded: a wall frozen on layer 1 no longer prints 0) |
 | `mol` | `phiM` | real | φ at the last interior layer (the bulk/reservoir side) — the Namics `phiM`, **not** the maximum |
@@ -1467,6 +1629,7 @@ Types: `int` → `%d`, `real` → `%.16e`, `string` → printed bare (like Namic
 | key | prop | meaning |
 |---|---|---|
 | `mol` | `phi` | volume-fraction profile of the molecule |
+| `mol` | `phi-<n>` | per-length profile of a **polydisperse** molecule: the density of the total-length-n chains alone (n as in the `.dist` file; one propagation in the converged field), summing to `phi` over the support. A length outside the realized distribution warns and writes zeros; on a monodisperse molecule the property is unknown (skipped with a warning). PySFBox extension |
 | `mon` | `phi` | volume-fraction profile of the monomer |
 | `mon` | `u` | self-consistent potential field u(z) of the monomer: the full exponent of its Boltzmann weight, `w + v·ψ − ε·EE` (w the per-site field the solver iterates, v the valence, EE the field energy), so a free monomer has φ = φ_b·exp(−u) |
 | `mon` | `phi-<state>` | per-state density profile (parent-monomer output) |
@@ -1484,6 +1647,17 @@ surface-zero or mirror ghosts, with a frozen wall segment overriding its
 ghost to the wall density. The integrand densities (`free_energy_density`,
 `grand_potential_density`) keep zero ghosts, as Namics writes them, so the
 written column sums to F/Ω.
+
+**`.dist` output** (PySFBox extension): declare `output : dist : append :
+false` and request `dist : mol : <name> : f` to dump a polydisperse
+molecule's whole-chain length distribution to a `.dist` file, numbered like
+the `.pro` (`base.dist`, `base_<j>.dist`, ...). Columns per molecule: `N`,
+the declared-side number fraction `f(N)` and weight fraction
+`w(N) = N·f(N)/ΣN·f`, plus the realized system and bulk sides
+`f_sys w_sys f_bulk w_bulk` (see SYSTEM vs BULK distributions); rows span
+the support. The file's moments reproduce the kal `Mn`/`Mw` columns
+(regression `tests/poly_dist.in`). Monodisperse molecules are skipped with a
+warning.
 
 ### What the output means
 

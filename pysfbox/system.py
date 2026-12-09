@@ -844,6 +844,14 @@ class System:
                 # tests/delta_critical_ratio.in guards it (the inverse flips
                 # the sign of the pinned phi_A - phi_B)
                 molA, molB = self.delta_molecules
+                for dm in (molA, molB):
+                    if dm.poly:
+                        raise NotImplementedError(
+                            f"mol {dm.name}: phi_ratio : critical_ratio "
+                            "for a POLYDISPERSE delta molecule (the "
+                            "critical point needs the Mw/Mz moments, not "
+                            "one length) is not supported; declare the "
+                            "ratio as a number")
                 self.phi_ratio = float(np.sqrt(molB.N / molA.N))
             else:
                 self.phi_ratio = float(ratio)
@@ -1138,7 +1146,15 @@ class System:
             if m is self.solvent or m is self.neutralizer:
                 continue
             if m.freedom == "restricted":
-                if m.has_pinned \
+                if m.poly:
+                    # FLOATING restricted poly: per-length implied bulk
+                    # sum_n theta_n/GN_n, stashed by _compute_phi_poly from
+                    # the SAME one-pass stem as the density this iteration
+                    # (lag-free: compute_phis propagates the non-solvent
+                    # molecules first). Grafted/pinned poly brushes get 0.
+                    m.phibulk = (0.0 if m.has_pinned
+                                 else getattr(m, "_poly_pb", 0.0))
+                elif m.has_pinned \
                         or not np.isfinite(m.lnGN) or m.theta <= 0:
                     m.phibulk = 0.0
                 else:
@@ -1148,7 +1164,24 @@ class System:
                         min(np.log(m.theta) - m.lnGN, 300.0)))
             B += m.phibulk
             if self.charged:
-                A += m.phibulk * m.charge_per_seg()
+                if (m.poly and m.freedom == "restricted"
+                        and m.phibulk > 0):
+                    # the floating poly's BULK composition is
+                    # field-dependent, so the bulk charge is the species
+                    # split times the mean valences -- not
+                    # phibulk * charge_per_seg (exact only when the bulk
+                    # holds the declared composition)
+                    segs = {s.name: s for s in m.seq}
+                    Pn = len(m._pre_mons)
+                    Sn = 0 if m._term_mon == m.dist_mon else 1
+                    vpre = sum(segs[nm].mean_valence()
+                               for nm in m._pre_mons)
+                    vterm = segs[m._term_mon].mean_valence() if Sn else 0.0
+                    A += (m._poly_cb * (vpre + vterm)
+                          + (m.phibulk - (Pn + Sn) * m._poly_cb)
+                          * segs[m.dist_mon].mean_valence())
+                else:
+                    A += m.phibulk * m.charge_per_seg()
         if self.neutralizer is not None:
             # electroneutral bulk (Namics system.cpp:2560-2592): solvent and
             # neutralizer jointly fill the remaining volume AND cancel the
@@ -1166,6 +1199,34 @@ class System:
         for name in self.phibulk_seg:
             self.phibulk_seg[name] = 0.0
         for m in self.molecules.values():
+            if m.poly:
+                P = len(m._pre_mons)
+                S = 0 if m._term_mon == m.dist_mon else 1
+                if m.freedom == "restricted" and m.phibulk > 0:
+                    # FLOATING restricted poly: the bulk composition is
+                    # FIELD-DEPENDENT (short chains enrich in the implied
+                    # reservoir), so the split runs over the per-length
+                    # implied bulk -- prefix/terminal one per chain
+                    # (bulk chain density cb), backbone the rest.
+                    cb = m._poly_cb
+                    for mon in m._pre_mons:
+                        self.phibulk_seg[mon] += cb
+                    self.phibulk_seg[m.dist_mon] += \
+                        m.phibulk - (P + S) * cb
+                    if S:
+                        self.phibulk_seg[m._term_mon] += cb
+                    continue
+                # FREE poly (the declared side IS the bulk side): the
+                # REALIZED expected composition (prefix + mean backbone +
+                # optional terminal, over the realized Nn); the declared
+                # block counts over the realized N would not sum to 1
+                for mon in m._pre_mons:
+                    self.phibulk_seg[mon] += m.phibulk / m.N
+                self.phibulk_seg[m.dist_mon] += \
+                    m.phibulk * (m.N - P - S) / m.N
+                if S:
+                    self.phibulk_seg[m._term_mon] += m.phibulk / m.N
+                continue
             for mon, cnt in m.blocks:
                 self.phibulk_seg[mon] += m.phibulk * (cnt / m.N)
 
@@ -1708,10 +1769,15 @@ class System:
         omega = np.zeros(lat.M)
         for m in self.molecules.values():
             # translational term -(phi/N - phibulk/N): the chain number
-            # density minus its bulk value, in the same floating-point
-            # order as the development tree, so the two trees' outputs
-            # stay byte-identical
-            omega -= m.phi / m.N - m.phibulk / m.N
+            # density minus its bulk value (Molecule.chain_density /
+            # bulk_chain_density, in the same floating-point order as the
+            # development tree, so the two trees' outputs stay
+            # byte-identical). A POLYDISPERSE molecule books it per chain
+            # length (each length is its own species): -sum_n (phi_n -
+            # phib_n)/n. The single-Nn form has the right total in a closed
+            # box but books it on the wrong sites and, for a floating
+            # restricted one, against the wrong bulk reference.
+            omega -= m.chain_density() - m.bulk_chain_density()
         omega -= self.alpha
         # chi pairs at species level: stateless mons + states (state chi
         # inheritance/overrides via _species_chi; state-resolved phi/side/
@@ -1872,10 +1938,11 @@ class System:
         # systems (why chi-free F-validations pass); required so that
         # F = Omega + sum n*mu (the mu double-sum carries the matching f_j
         # f_k piece). Found in the 5 Jul 2026 physics review.
+        # POLYDISPERSE molecules use the REALIZED composition and the
+        # per-length pair moment (Molecule.poly_composition): the reference
+        # is sum_n n_n c_j(n) c_k(n)/n, not the declared blocks.
         for m in self.molecules.values():
-            frac = {}
-            for mon, cnt in m.blocks:
-                frac[mon] = frac.get(mon, 0.0) + cnt / m.N
+            frac, cov = self._mol_fractions(m)
             const = 0.0
             for sj in self.partners:
                 fj = frac.get(sj.seg.name, 0.0) * sj.alphabulk
@@ -1886,6 +1953,10 @@ class System:
                     if chi:
                         fk = frac.get(sk.seg.name, 0.0) * sk.alphabulk
                         const -= 0.5 * chi * fj * fk
+                        if cov:
+                            const -= (0.5 * chi * sj.alphabulk * sk.alphabulk
+                                      * cov.get((sj.seg.name, sk.seg.name),
+                                                0.0))
             if const:
                 F += m.phi * const
         F *= self.ksam
@@ -1932,10 +2003,11 @@ class System:
                       "NiN")
             return None
         mu = np.log(theta) - mol.lnGN + 1.0
-        mu -= N * sum(m.phibulk / m.N for m in self.molecules.values())
-        frac = {}
-        for mon, cnt in mol.blocks:
-            frac[mon] = frac.get(mon, 0.0) + cnt / N
+        # bulk chain number density, per length for a floating restricted
+        # polydisperse molecule (lockstep with grand_potential_density)
+        mu -= N * sum(m.bulk_chain_density()
+                      for m in self.molecules.values())
+        frac, cov = self._mol_fractions(mol)
         # species-level double sum: a state contributes its bulk-fraction
         # share of both the segment bulk density and the molecule fraction
         # (phibulk_s = phibulk_X*alphabulk_s, f_s = f_X*alphabulk_s; cf.
@@ -1953,8 +2025,72 @@ class System:
                            * sk.alphabulk)
                     fk = frac.get(sk.seg.name, 0.0) * sk.alphabulk
                     chi_sum += 0.5 * chi * (pbj - fj) * (pbk - fk)
+                    if cov:
+                        # polydisperse: mu is the NUMBER AVERAGE of the
+                        # per-length mu_n, whose quadratic term averages
+                        # c_j c_k/n (Molecule.poly_composition)
+                        chi_sum += (0.5 * chi * sj.alphabulk * sk.alphabulk
+                                    * cov.get((sj.seg.name, sk.seg.name),
+                                              0.0))
         mu -= N * chi_sum
         return mu
+
+    def _mol_fractions(self, mol):
+        """Fraction f_j of each segment type in molecule `mol` (cnt/N from
+        the declared blocks) and, for a POLYDISPERSE molecule, the realized
+        composition plus the pair-moment excess cov
+        (Molecule.poly_composition); cov is None otherwise, so the
+        monodisperse path is untouched."""
+        if mol.poly:
+            return mol.poly_composition()
+        frac = {}
+        for mon, cnt in mol.blocks:
+            frac[mon] = frac.get(mon, 0.0) + cnt / mol.N
+        return frac, None
+
+    # ---- free polydisperse placeholder gate (review 6 Oct 2026) ----------
+    # A FREE polydisperse molecule keeps the mixture placeholder GN = 1
+    # (lnGN = 0): each length is its own species at its own bulk density,
+    # and no single effective GN makes both F and the molecule's mu exact
+    # (its mu would depend on the box size; n = theta/N counts with the
+    # BULK mean length). The columns built on it -- mol mu/n/GN of that
+    # molecule, sys free_energy and the free_energy_density profile --
+    # print NiN with a one-time note, and searches on them raise. Omega
+    # (chain_density per length), theta, profiles and the other molecules'
+    # mu are exact and not gated; restricted (grafted or floating) poly
+    # molecules have the exact GN.
+    _FREE_POLY_MOL = ("mu", "Mu", "MU", "n", "GN")
+    _FREE_POLY_SYS = ("free_energy", "free_energy(po)",
+                      "free_energy_density")
+
+    def free_poly_molecules(self):
+        """Names of the FREE polydisperse molecules (GN = 1 placeholder)."""
+        return [m.name for m in self.molecules.values()
+                if m.poly and m.freedom == "free"]
+
+    def free_poly_gated(self, key, name, prop):
+        """True when (key, name, prop) is a column built on the free
+        polydisperse GN = 1 placeholder (see the block comment above)."""
+        prop = prop.replace(" ", "")
+        if key == "mol":
+            return ((prop in self._FREE_POLY_MOL or prop.startswith("mu-"))
+                    and name in self.free_poly_molecules())
+        if key == "sys":
+            return (prop in self._FREE_POLY_SYS
+                    and bool(self.free_poly_molecules()))
+        return False
+
+    def _free_poly_nin(self, label):
+        if label in _WARN_NOTES:                # once per process
+            return
+        _WARN_NOTES.add(label)
+        names = ", ".join(self.free_poly_molecules())
+        print(f"  note: {label}: not defined with a FREE polydisperse "
+              f"molecule ({names}): its translational term uses the "
+              "GN = 1 mixture placeholder (each length is its own species; "
+              "no single GN makes F and mu exact, mu would depend on the "
+              "box size) -> NiN. grand_potential, theta and profiles are "
+              "exact; declare the molecule restricted for exact F/mu")
 
     # ---- the characteristic function X (Namics sys : X) ---------------------
     def characteristic_X(self):
@@ -2058,6 +2194,9 @@ class System:
             if prop == "volume":
                 return "real", self.lat.volume
         if key == "sys":
+            if self.free_poly_gated("sys", name, prop):
+                self._free_poly_nin(f"sys : {prop}")
+                return None, None
             if prop == "grand_potential":
                 return "real", self.grand_potential()
             if prop == "electrode_charge":
@@ -2167,6 +2306,9 @@ class System:
                                             - lat.L_sum * st.phibulk)
         if key == "mol" and name in self.molecules:
             m = self.molecules[name]
+            if self.free_poly_gated("mol", name, prop):
+                self._free_poly_nin(f"mol : {name} : {prop}")
+                return None, None
             # per-state chemical potential mu-STATE = Mu + ln(alphabulk_s)
             # (Namics molecule.cpp:2079-2088, chainlength-1 molecules only;
             # computed FRESH here -- Namics accumulates across output
@@ -2196,10 +2338,61 @@ class System:
                       "use ln GN and are exact)")
                 return float("inf")
 
+            def _dual_moments(side):
+                """(Mn, Mw) of the realized SYSTEM or BULK weight-fraction
+                distribution (side = 'w_sys'/'w_bulk'); monodisperse ->
+                (N, N)."""
+                if not m.poly:
+                    return float(m.N), float(m.N)
+                d = m.dual_distributions()
+                w, nn = d[side], d["n"].astype(float)
+                if w.sum() <= 0:
+                    return float("nan"), float("nan")
+                mn = 1.0 / (w / nn).sum() * w.sum()
+                mw = (w * nn).sum() / w.sum()
+                return mn, mw
+
+            def _length_moments():
+                """Realized WHOLE-CHAIN length moments (Mn, Mw, Mz). For a
+                polydisperse molecule computed from the ACTUAL discrete
+                distribution f (support truncation shows up honestly --
+                declared block-PDI 2.0 realizes ~1.95 -- and the fixed
+                prefix narrows the whole-chain PDI below the declared block
+                value); monodisperse: all equal N."""
+                if m.poly:
+                    nn = np.arange(len(m.f), dtype=float)
+                    w0 = float(m.f.sum())
+                    m1 = float((nn * m.f).sum())
+                    m2 = float((nn ** 2 * m.f).sum())
+                    m3 = float((nn ** 3 * m.f).sum())
+                    return m1 / w0, m2 / m1, m3 / m2
+                return float(m.N), float(m.N), float(m.N)
+
             table = {"theta": m.get_theta, "theta_exc": m.get_theta_exc,
                      # Namics accepts both spellings (oracle-checked 21 Jul
                      # 2026: identical columns)
                      "thetaexc": m.get_theta_exc,
+                     # realized length-distribution moments (PySFBox
+                     # extension; see _length_moments)
+                     "Mn": lambda: _length_moments()[0],
+                     "Mw": lambda: _length_moments()[1],
+                     "Mz": lambda: _length_moments()[2],
+                     "PDI": lambda: (_length_moments()[1]
+                                     / _length_moments()[0]),
+                     # SYSTEM vs BULK realized moments (PySFBox extension,
+                     # Molecule.dual_distributions: restricted DECLARES the
+                     # system side, free the bulk side; the other follows
+                     # from the per-length GN_n -- fractionation made
+                     # quantitative). Plain Mn/Mw/Mz/PDI above stay the
+                     # DECLARED-side realized moments.
+                     "Mn_sys": lambda: _dual_moments("w_sys")[0],
+                     "Mw_sys": lambda: _dual_moments("w_sys")[1],
+                     "PDI_sys": lambda: (_dual_moments("w_sys")[1]
+                                         / _dual_moments("w_sys")[0]),
+                     "Mn_bulk": lambda: _dual_moments("w_bulk")[0],
+                     "Mw_bulk": lambda: _dual_moments("w_bulk")[1],
+                     "PDI_bulk": lambda: (_dual_moments("w_bulk")[1]
+                                          / _dual_moments("w_bulk")[0]),
                      "phibulk": lambda: m.phibulk,
                      "Mu": lambda: self.chemical_potential(m),
                      "MU": lambda: self.chemical_potential(m),
@@ -2329,6 +2522,15 @@ class System:
         """Profile arrays for .pro output (interior incl. ghosts)."""
         if key == "mol" and name in self.molecules and prop == "phi":
             return self.molecules[name].phi
+        if (key == "mol" and name in self.molecules
+                and self.molecules[name].poly
+                and re.fullmatch(r"phi-\d+", prop)):
+            # per-length density of a polydisperse molecule (PySFBox
+            # extension): phi-<n> = the profile of the total-length-n chains
+            # only, one propagation in the converged field (see
+            # Molecule.phi_of_length). n as in the .dist output; on a
+            # monodisperse molecule the request falls through to NiN.
+            return self.molecules[name].phi_of_length(int(prop[4:]))
         if key == "mol" and name in self.molecules and prop.startswith("phi_"):
             # per-monomer contribution to a molecule's density
             # (Namics underscore notation, e.g. mol : poly : phi_A). Zero
@@ -2369,6 +2571,9 @@ class System:
             # the delta-constraint Lagrange field (PySFBox extension --
             # Namics does not expose it; nonzero only on delta_range sites)
             return self.beta
+        if key == "sys" and self.free_poly_gated("sys", name, prop):
+            self._free_poly_nin(f"sys : {prop}")
+            return None
         if key == "sys" and prop == "free_energy_density":
             return self.free_energy_density()
         if key == "sys" and prop == "grand_potential_density":
@@ -2716,6 +2921,10 @@ class System:
                     "converged, but density was lost inside the "
                     "composition law, so every observable of this state "
                     "is wrong. " + cause, MassAccountingError)
+            if m.poly:
+                # polydisperse molecules are checked on theta only: their
+                # per-type split is field-dependent when floating
+                continue
             counts = {}
             for s in m.seq:
                 counts[s.name] = counts.get(s.name, 0) + 1

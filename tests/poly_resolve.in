@@ -1,0 +1,47 @@
+// Per-length resolve of a polydisperse grafted brush (PySFBox extension,
+// roadmap item 3 'resolve_lengths'): pro : mol : X : phi-<n> writes the
+// density profile of the TOTAL-length-n chains only (n as in the .dist
+// file), one backward evaluation in the converged field. Same brush as
+// poly_brush.in (SZ PDI 1.5, block Mn 50, theta solvent). Validated at
+// machine precision (23 Jul 2026): phi-n == the textbook fixed-length
+// restricted-chain density in the same field (1.2e-15), the phi-n over the
+// full support sum to the one-pass total (5.6e-16), and each integrates to
+// theta_n = sigma*f_n*n exactly. The brush fractionates: short chains hug
+// the wall, long chains extend (phi-30 peaks below phi-120).
+lat : flat : n_layers : 60
+lat : flat : geometry : flat
+lat : flat : lattice_type : hexagonal
+lat : flat : lowerbound : surface
+lat : flat : upperbound : mirror
+
+mon : S : freedom : frozen
+mon : S : frozen_range : lowerbound
+mon : W : freedom : free
+mon : A : freedom : free
+mon : X : freedom : pinned
+mon : X : pinned_range : firstlayer
+
+mon : A : chi_W : 0.5
+
+mol : brush : composition : (X)1(A)50
+mol : brush : freedom : restricted
+mol : brush : theta : 5
+mol : brush : dispersity : 1.5
+
+mol : water : freedom : solvent
+mol : water : composition : (W)1
+
+newton : isaac : method : pseudohessian
+newton : isaac : tolerance : 1e-8
+newton : isaac : iterationlimit : 10000
+
+output : kal : append : false
+kal : mon : A : theta
+kal : mol : brush : Mn
+kal : mol : brush : Mw
+output : pro : append : false
+pro : mol : brush : phi
+pro : mol : brush : phi-30
+pro : mol : brush : phi-51
+pro : mol : brush : phi-120
+start

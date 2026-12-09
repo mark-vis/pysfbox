@@ -6,8 +6,8 @@ import numpy as np
 
 from .inputreader import (_copy, _suggest, get_blocks, last, read_input,
                           set_value, substitute_aliases)
-from .output import (collect_kal, collect_pro, kal_path, pro_path,
-                     write_kal, write_pro)
+from .output import (collect_kal, collect_pro, dist_path, kal_path, pro_path,
+                     write_dist, write_kal, write_pro)
 from .system import InputAuditError, System, _layer_count
 
 
@@ -690,6 +690,16 @@ def _target_error(system, target):
     sign conventions (System::GetError / Molecule::GetError) so the
     false-position bracketing behaves the same. Returns (error, value)."""
     item, obj, prop, val = target
+    if system.free_poly_gated(item, obj, prop):
+        # F and a FREE polydisperse molecule's mu/n rest on the GN = 1
+        # placeholder (System.free_poly_gated)
+        raise NotImplementedError(
+            f"var target '{item} : {obj} : {prop}' is not defined with a "
+            "FREE polydisperse molecule "
+            f"({', '.join(system.free_poly_molecules())}) in the system: its "
+            "translational term uses the GN = 1 mixture placeholder, so F "
+            "and its mu/n are not exact -- declare the molecule restricted "
+            "(exact GN), or search on theta/phibulk/grand_potential")
     if item == "sys":
         if prop == "grand_potential":
             gp = system.grand_potential()
@@ -1189,6 +1199,9 @@ def _run_file(path, verbose, opened):
         _reset_start_notes()
         kal_specs = kal_columns if _output_specs(settings, "kal") else []
         pro_specs = _output_specs(settings, "pro")
+        # `.dist` (PySFBox extension): length-distribution dump for
+        # polydisperse molecules, `dist : mol : <name> : f`
+        dist_specs = _output_specs(settings, "dist")
         pro_bounds = _pro_write_bounds(settings)
         newton = _newton_options(settings)
         plan = _var_plan(settings)
@@ -1356,5 +1369,8 @@ def _run_file(path, verbose, opened):
                 settings, system, start_i, subl, kal_specs, pro_specs,
                 pro_path(base, n_starts, start_i, subl, has_var), pro_bounds,
                 scan=(tag.strip(" []").split(" = ") if tag else None))
+            if dist_specs:
+                write_dist(dist_path(base, n_starts, start_i, subl, has_var),
+                           dist_specs, system)
     outputs.close()
     return system

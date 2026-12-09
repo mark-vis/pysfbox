@@ -29,6 +29,64 @@ def pro_path(base, n_starts, start, subl, has_var):
     return f"{base}_{start}_{subl}.pro"
 
 
+def dist_path(base, n_starts, start, subl, has_var):
+    """`.dist` files are numbered exactly like `.pro`."""
+    return pro_path(base, n_starts, start, subl, has_var)[:-4] + ".dist"
+
+
+def write_dist(path, specs, system):
+    """Length-distribution dump (PySFBox extension): spec lines
+    `dist : mol : <name> : f` write, for each requested POLYDISPERSE
+    molecule, the whole-chain length distribution as columns
+    N, number fraction f(N), weight fraction w(N) = N f(N)/sum(N f) --
+    the DECLARED side -- plus (30 Jul 2026) the realized SYSTEM and BULK
+    sides f_sys/w_sys/f_bulk/w_bulk from Molecule.dual_distributions
+    (restricted declares the system side, free the bulk side; the other
+    is the fractionation result). Rows span the distribution's support.
+    Non-polydisperse molecules are skipped with a warning (their
+    'distribution' is a delta at N)."""
+    cols, labels = [], []
+    for k, n, p in specs:
+        if k != "mol" or p != "f" or n not in system.molecules:
+            print(f"  warning: dist property {k}:{n}:{p} unknown; skipped "
+                  "(supported: dist : mol : <name> : f)")
+            continue
+        m = system.molecules[n]
+        if not getattr(m, "poly", False):
+            print(f"  warning: mol '{n}' is monodisperse (no dispersity); "
+                  "dist output skipped")
+            continue
+        f = np.asarray(m.f, dtype=float)
+        f = f / f.sum()
+        w = np.arange(len(f)) * f
+        w = w / w.sum()
+        d = m.dual_distributions()
+        full = {}
+        for key in ("f_sys", "w_sys", "f_bulk", "w_bulk"):
+            arr = np.zeros(len(f))
+            arr[d["n"]] = d[key]
+            full[key] = arr
+        cols.append((f, w, full))
+        labels.append(n)
+    if not cols:
+        return
+    lo = min(int(np.nonzero(f > 0)[0][0]) for f, _, _ in cols)
+    hi = max(int(np.nonzero(f > 0)[0][-1]) for f, _, _ in cols)
+    with open(path, "w") as fp:
+        fp.write("N\t" + "\t".join(
+            f"mol:{n}:f\tmol:{n}:w\tmol:{n}:f_sys\tmol:{n}:w_sys"
+            f"\tmol:{n}:f_bulk\tmol:{n}:w_bulk" for n in labels) + "\n")
+        for N in range(lo, hi + 1):
+            row = [f"{N:d}"]
+            for f, w, full in cols:
+                vals = [f[N] if N < len(f) else 0.0,
+                        w[N] if N < len(w) else 0.0] + [
+                    full[key][N] if N < len(full[key]) else 0.0
+                    for key in ("f_sys", "w_sys", "f_bulk", "w_bulk")]
+                row.extend(f"{v:.16e}" for v in vals)
+            fp.write("\t".join(row) + "\n")
+
+
 def collect_kal(specs, system):
     """One kal row as data: a list of (kind, value), kind in 'int' / 'real'
     / 'string' / 'nin' (value None). Prints the NiN notes; the text writer

@@ -5,6 +5,7 @@ Namics classes (segment.cpp, molecule.cpp, mol_linear.cpp, mol_branched.cpp,
 mol_comb.cpp, mol_dendrimer.cpp).
 """
 
+import math
 import re
 
 import numpy as np
@@ -603,6 +604,399 @@ def parse_architecture(comp, segments, mol_name):
     return None                                   # linear (incl. group sugar)
 
 
+# ------------------------------------------------ polydispersity (one-pass)
+def schulz_zimm(Nn, pdi, nmax, nmin=1):
+    """Schulz-Zimm NUMBER-fraction distribution f[N], N = 0..nmax.
+    pdi = Mw/Mn (>1); pdi = 1 is a delta at round(Nn)."""
+    f = np.zeros(nmax + 1)
+    if pdi <= 1.0 + 1e-9:
+        f[int(round(Nn))] = 1.0
+        return f
+    k = 1.0 / (pdi - 1.0)
+    n = np.arange(nmin, nmax + 1, dtype=float)
+    lnf = k * np.log(k / Nn) - math.lgamma(k) + (k - 1) * np.log(n) - k * n / Nn
+    f[nmin:] = np.exp(lnf)
+    f /= f.sum()
+    return f
+
+
+def lognormal_dist(Nn, pdi, nmax, nmin=1):
+    """Log-normal NUMBER-fraction distribution f[N], N = 0..nmax
+    (radical/industrial synthesis): ln n ~ Normal(mu, s2) with s2 = ln(pdi),
+    mu = ln(Nn) - s2/2, so E[n] = Nn and Mw/Mn = e^{s2} = pdi exactly (before
+    integer truncation). Heavier tail than Schulz-Zimm at equal PDI -- the
+    support-window clip warning matters sooner."""
+    f = np.zeros(nmax + 1)
+    if pdi <= 1.0 + 1e-9:
+        f[int(round(Nn))] = 1.0
+        return f
+    s2 = math.log(pdi)
+    mu = math.log(Nn) - 0.5 * s2
+    n = np.arange(nmin, nmax + 1, dtype=float)
+    lnf = -np.log(n) - (np.log(n) - mu) ** 2 / (2.0 * s2)
+    f[nmin:] = np.exp(lnf - lnf.max())
+    f /= f.sum()
+    return f
+
+
+def normal_dist(Nn, pdi, nmax, nmin=1):
+    """Truncated-Gaussian NUMBER-fraction distribution f[N]: n ~
+    Normal(Nn, sig2) with sig = Nn*sqrt(pdi-1) (so Mw/Mn = 1 + sig2/Nn2 =
+    pdi before truncation), CUT to n >= nmin and renormalised -- a Gaussian
+    on positive integers is necessarily clipped ('bit awkward, but alas');
+    the cut shifts the REALIZED moments up slightly, which the kal
+    Mn/Mw/PDI columns and the .dist output report honestly."""
+    f = np.zeros(nmax + 1)
+    if pdi <= 1.0 + 1e-9:
+        f[int(round(Nn))] = 1.0
+        return f
+    sig = Nn * math.sqrt(pdi - 1.0)
+    n = np.arange(nmin, nmax + 1, dtype=float)
+    f[nmin:] = np.exp(-((n - Nn) ** 2) / (2.0 * sig * sig))
+    f /= f.sum()
+    return f
+
+
+def poisson_dist(Nn, nmax, nmin=1):
+    """Poisson NUMBER-fraction distribution f[N] (living/anionic
+    polymerization): n - 1 ~ Poisson(lam) with lam = Nn - 1, so E[n] = Nn
+    and the PDI is DETERMINED, Mw/Mn = 1 + lam/Nn^2 ~ 1 + 1/Nn -- narrow
+    but honestly not a delta. Takes no dispersity parameter."""
+    f = np.zeros(nmax + 1)
+    lam = float(Nn) - 1.0
+    if lam <= 1e-12:
+        f[max(int(round(Nn)), 1)] = 1.0
+        return f
+    n = np.arange(max(nmin, 1), nmax + 1, dtype=float)
+    lnf = -lam + (n - 1.0) * math.log(lam) - np.array(
+        [math.lgamma(v) for v in n])
+    f[max(nmin, 1):] = np.exp(lnf - lnf.max())
+    f /= f.sum()
+    return f
+
+
+def flory_dist(Nn, nmax, nmin=1):
+    """Flory most-probable NUMBER-fraction distribution f[N] (step-growth
+    at conversion p): f(n) = (1-p) p^(n-1) with p = 1 - 1/Nn, so E[n] = Nn
+    and Mw/Mn = 1 + p -> 2. Mathematically the Schulz-Zimm k = 1 member;
+    the named keyword documents intent and takes no dispersity parameter."""
+    f = np.zeros(nmax + 1)
+    if Nn <= 1.0 + 1e-12:
+        f[1] = 1.0
+        return f
+    p = 1.0 - 1.0 / float(Nn)
+    n = np.arange(max(nmin, 1), nmax + 1, dtype=float)
+    f[max(nmin, 1):] = np.exp((n - 1.0) * math.log(p))
+    f /= f.sum()
+    return f
+
+
+# distribution registry: kind -> (generator, needs_dispersity)
+_DISTRIBUTIONS = {
+    "schulz_zimm": (schulz_zimm, True),
+    "schulz-zimm": (schulz_zimm, True),
+    "sz": (schulz_zimm, True),
+    "lognormal": (lognormal_dist, True),
+    "log-normal": (lognormal_dist, True),
+    "normal": (normal_dist, True),
+    "gaussian": (normal_dist, True),
+    "poisson": (poisson_dist, False),
+    "flory": (flory_dist, False),
+}
+
+
+def make_distribution(kind, Nn, pdi, nmax, nmin=1):
+    """Dispatch a NUMBER-fraction distribution by keyword (`mol : X :
+    distribution : <kind>`). Kinds without a dispersity parameter (poisson,
+    flory) ignore pdi; the caller warns if one was declared.
+
+    SHORTEST LENGTH nmin > 1 (audit 9 Dec 2026, MOD-1; Mark's option (a)):
+    a kind WITHOUT a dispersity parameter is defined by its mean alone, so
+    its parameter is chosen such that the CONDITIONAL mean on n >= nmin is
+    the declared Nn: the distribution is generated on n' = n - (nmin - 1)
+    >= 1 with mean Nn - (nmin - 1) and shifted up (flory p = 1 - 1/(Nn -
+    nmin + 1); poisson n - nmin ~ Poisson(Nn - nmin)). Cutting the nmin = 1
+    generator instead moved a memoryless flory up by a whole segment. The
+    kinds WITH a dispersity parameter keep the cut + renormalisation (their
+    declared pair (Mn, PDI) cannot be met by a shift alone; the caller's
+    moment note reports the realised pair)."""
+    gen, needs_pdi = _DISTRIBUTIONS[kind]
+    if needs_pdi:
+        return gen(Nn, pdi, nmax, nmin)
+    shift = max(int(nmin), 1) - 1
+    if shift == 0:
+        return gen(Nn, nmax, nmin)
+    f = np.zeros(nmax + 1)
+    f[shift:] = gen(float(Nn) - shift, nmax - shift, 1)
+    return f
+
+
+def _dist_moments(f):
+    """(Mn, PDI = Mw/Mn) of a number-fraction array f[n], n = the index."""
+    n = np.arange(len(f), dtype=float)
+    m0 = float(f.sum())
+    m1 = float((n * f).sum())
+    return m1 / m0, float((n * n * f).sum()) * m0 / m1 ** 2
+
+
+def _untruncated_moments(kind, Nn, pdi, nmax, nmin, cap=4_000_000):
+    """(Mn, PDI, converged) of the distribution `kind` without the support
+    window: the generator is evaluated on ever wider windows (from
+    max(40*Nn+60, 2*nmax), doubling) until the PDI moves by less than 1e-7
+    relative. A vector evaluation, no propagation. `converged` is False
+    when `cap` lengths did not suffice (a very fat log-normal tail); the
+    PDI is then a lower bound."""
+    nmax = max(int(40 * Nn + 60), 2 * nmax)
+    prev = None
+    while True:
+        mn, p = _dist_moments(make_distribution(kind, Nn, pdi, nmax, nmin))
+        if prev is not None and abs(p - prev) <= 1e-7 * p:
+            return mn, p, True
+        if nmax >= cap:
+            return mn, p, False
+        prev, nmax = p, 2 * nmax
+
+
+def _tail_window(kind, Nn, pdi, nmax0, nmin, tol, name, cap=4_000_000):
+    """Smallest length window nmax such that the distribution `kind`
+    (evaluated without a window) carries at most a fraction `tol` of its
+    WEIGHT, sum m f(m), at lengths m > nmax. The reference distribution is
+    evaluated on windows doubling from max(40*Nn+60, 2*nmax0) until the
+    tail of that reference itself is below tol/100 of the weight; a vector
+    evaluation, no propagation."""
+    nref = max(int(40 * Nn + 60), 2 * nmax0)
+    while True:
+        f = make_distribution(kind, Nn, pdi, nref, nmin)
+        w = np.arange(len(f), dtype=float) * f
+        tail = np.cumsum(w[::-1])[::-1] / w.sum()   # tail[m] = W(>= m)/W
+        # the reference window must itself be converged at tol: its last
+        # lengths carry (much) less than tol of the weight
+        if tail[int(0.9 * nref)] <= 1e-2 * tol:
+            break
+        if nref >= cap:
+            raise ValueError(
+                f"mol {name}: tail_tolerance {tol:g} needs a length window "
+                f"beyond {cap} for this {kind} distribution -- loosen the "
+                "tolerance")
+        nref *= 2
+    # tail[m + 1] = weight beyond m; first m where it drops to tol
+    beyond = np.append(tail[1:], 0.0)
+    nmax = int(np.argmax(beyond <= tol))
+    return max(nmax, nmin + 1)
+
+
+def onepass_brush(lat, GF_pre, GB, Gterm, f, theta, pre_mons, bmon, term_mon):
+    """Density of a POLYDISPERSE grafted (restricted) chain in ONE forward +
+    ONE backward pass -- cost independent of how many chain lengths f spans.
+
+    Chain = fixed prefix (segments `pre_mons`, e.g. the grafting block) + a
+    distributed homopolymer block of monomer `bmon` (the backbone, length
+    distributed by f over total length N) + an optional single terminal segment
+    `term_mon` (e.g. a repulsive end). The forward stem is shared; the backward
+    is seeded at every length's free end by f[N]/G_N with the per-length
+    partition function G_N taken from the same forward pass, and renormalised by
+    the forward step factors so 1/G_N stays O(1) (no overflow for long chains).
+    Returns (phi_per_seg dict, sigma=chains/area, lnGN) with lnGN the
+    per-length TRUE-frame log partition functions on the support (NaN
+    elsewhere or where the field killed the chain) -- free of charge from
+    the ws the seeds already need, and what the FLOATING restricted
+    molecule's implied bulk consumes."""
+    M = lat.M
+    nmax = len(f) - 1
+    P = len(GF_pre)
+    Nn = float(np.dot(np.arange(len(f)), f))
+    sigma = theta / Nn
+    # NB every set_bounds call below uses the DEFAULT fill (surface faces
+    # -> 0, mirror -> copy): exactly what a propagator wants.
+
+    # by construction (_setup_poly) every supported length exceeds the prefix:
+    # the distributed block follows the P prefix segments (+ optional tail)
+    assert not np.any(f[:P + 1] > 0), "polydisperse support overlaps prefix"
+
+    GF = np.zeros((nmax + 1, M)); mfwd = np.ones(nmax + 2)
+    GF[1] = GF_pre[0]
+    for s in range(2, nmax + 1):
+        g = lat.propagate(GF[s - 1], GF_pre[s - 1] if s <= P else GB)
+        m = g.max(); m = m if (m > 0 and np.isfinite(m)) else 1.0
+        GF[s] = g / m; mfwd[s] = m
+    # per-length partition functions ws[s], needed where f[s] > 0 (backward
+    # seeds and the terminal-segment weights). Without a distinct terminal
+    # segment (Gterm is GB) the propagation ws would repeat is EXACTLY the
+    # forward step already taken (every supported s exceeds P, see the assert
+    # above, so that step used GB): propagate(GF[s-1], GB) = mfwd[s]*GF[s],
+    # hence ws[s] = mfwd[s] * weighted_sum(GF[s]) -- a scalar dot instead of
+    # a full propagation sweep.
+    ws = np.ones(nmax + 1)
+    lnGN = np.full(nmax + 1, np.nan)
+    # lnprod[s-1] = sum_{k<=s-1} ln mfwd[k]: re-inflates ws[s] (stored frame)
+    # to the true-frame ln GN_s (mfwd[0] = mfwd[1] = 1 contribute 0)
+    lnprod = np.cumsum(np.log(mfwd))
+    if not (Gterm is GB) and lat.fjc == 1:
+        # adjoint form of the terminal step: lattice reciprocity
+        # L_z lambda(z->y) = L_y lambda(y->z) (exact for the planar/curved
+        # step weights, incl. the mirror ghost fold, which is
+        # L-self-adjoint) gives weighted_sum(propagate(x, Gterm)) = dot(L * <Gterm>, x)
+        # with the same ghost convention -- one stencil once, then a
+        # scalar dot per length instead of a propagation sweep.
+        wvec = lat.L * lat.site_average(lat.set_bounds(Gterm))
+    else:
+        wvec = None
+    for s in range(2, nmax + 1):
+        if f[s] > 0:
+            if Gterm is GB:
+                v = mfwd[s] * lat.weighted_sum(GF[s])
+            elif wvec is not None:
+                v = float(np.dot(wvec, GF[s - 1]))
+            else:                       # fjc > 1: honest terminal propagation
+                v = lat.weighted_sum(lat.propagate(GF[s - 1], Gterm))
+            ws[s] = v if v > 0 else 1.0
+            if v > 0:
+                lnGN[s] = math.log(v) + lnprod[s - 1]
+    Ab = np.zeros((nmax + 2, M))
+    for s in range(nmax, 1, -1):
+        seed = (f[s] / ws[s]) * mfwd[s] * Gterm if f[s] > 0 else 0.0
+        # the backward step carries the single-segment weight of the monomer
+        # AT position s (Gb(.,s) = G_s * <Gb(.,s+1)>): prefix positions
+        # 2..P use their prefix monomer GF_pre[s-1], only the distributed
+        # backbone uses GB. Using GB through a multi-segment prefix corrupts
+        # the prefix-segment densities (found in the 5 Jul 2026 review;
+        # latent because every shipped input has a single-segment prefix).
+        seg = GB if s > P else GF_pre[s - 1]
+        Ab[s] = seed + lat.propagate(Ab[s + 1], seg) / mfwd[s + 1]
+
+    per = {}
+    def add(mon, arr):
+        per[mon] = per.get(mon, 0.0) + arr
+    # density accumulation over all lengths in one stacked stencil:
+    #   phi_s = sigma * GF[s] * <Ab[s+1]> / mfwd[s+1],   s = 1..nmax,
+    # prefix rows go to their own segment types, backbone rows sum into one
+    # weighted matrix product.
+    SB = lat.site_average_many(lat.set_bounds_many(Ab[2:nmax + 2]))
+    w = sigma / mfwd[2:nmax + 2]                    # weight of row s at s-1
+    C = GF[1:nmax + 1] * SB                         # (nmax, M)
+    for s in range(1, P + 1):
+        add(pre_mons[s - 1], w[s - 1] * C[s - 1])
+    add(bmon, w[P:] @ C[P:])
+    Fterm = np.zeros(M)
+    for s in range(1, nmax):
+        if f[s + 1] > 0:
+            Fterm += (f[s + 1] / ws[s + 1]) * GF[s]
+    ft = lat.site_average(lat.set_bounds(Fterm))
+    add(term_mon, sigma * Gterm * ft)
+    return per, sigma, lnGN
+
+
+def onepass_free(lat, GF_pre, GB, Gterm, f, phibulk, pre_mons, bmon,
+                 term_mon):
+    """Density of a POLYDISPERSE FREE (non-grafted) chain in ONE forward +
+    ONE backward pass. The bulk is
+    an equilibrium mixture: chain number density c = phibulk/N_n, the
+    length-n component seeds the shared backward accumulator with absolute
+    weight c*f(n) -- NO per-length partition function (that is the
+    restricted case's theta bookkeeping). In the code's renormalised
+    frames the seed at length s carries exp(-Lsuf[s]) with
+    Lsuf[s] = sum_{k>s} ln mfwd[k] (suffix log-products), and the density
+    rows are re-inflated by exp(LTOT + ledger) -- all exponents combined
+    IN LOG before a single exp per row, with lazy per-row rescaling of the
+    accumulator (Invariant 4: any new propagator keeps the log-domain
+    bookkeeping). At a SOLVED state the exponents are bounded by
+    ln(1/phibulk)+O(1) (phi <= 1); wildly unphysical transients can still
+    overflow, the same documented caveat as the restricted one-pass.
+    Far-field identity (algebraic, machine-precision): phi -> phibulk.
+    Returns (phi_per_seg dict, c = chains per site in the bulk)."""
+    M = lat.M
+    nmax = len(f) - 1
+    P = len(GF_pre)
+    Nn = float(np.dot(np.arange(len(f)), f))
+    c = phibulk / Nn
+    # default ghost fills throughout (surface -> 0), like onepass_brush
+    assert not np.any(f[:P + 1] > 0), "polydisperse support overlaps prefix"
+    if c <= 0.0:
+        z = np.zeros(M)
+        per = {mon: z.copy() for mon in set(pre_mons + [bmon, term_mon])}
+        return per, 0.0
+
+    # forward stem, identical to onepass_brush
+    GF = np.zeros((nmax + 1, M)); mfwd = np.ones(nmax + 2)
+    GF[1] = GF_pre[0]
+    for s in range(2, nmax + 1):
+        g = lat.propagate(GF[s - 1], GF_pre[s - 1] if s <= P else GB)
+        m = g.max(); m = m if (m > 0 and np.isfinite(m)) else 1.0
+        GF[s] = g / m; mfwd[s] = m
+    lnm = np.log(mfwd)                          # ln mfwd[k]; ln 1 = 0 pads
+    # Lsuf[s] = sum_{k=s+1..nmax+1} ln mfwd[k]; LTOT = sum over all k
+    Lsuf = np.zeros(nmax + 3)
+    for s in range(nmax, 0, -1):
+        Lsuf[s] = Lsuf[s + 1] + lnm[s + 1]
+    LTOT = Lsuf[1]                              # mfwd[1] = 1
+    lnc = math.log(c)
+
+    # backward accumulator with a per-row lazy log ledger: stored row
+    # Ab[s] = true row * exp(-Lb[s])
+    BIGL = math.log(BIG)
+    Ab = np.zeros((nmax + 2, M)); Lb = np.zeros(nmax + 2)
+    for s in range(nmax, 1, -1):
+        seg = GB if s > P else GF_pre[s - 1]
+        row = lat.propagate(Ab[s + 1], seg) / mfwd[s + 1]
+        L = Lb[s + 1]
+        if f[s] > 0:
+            # seed_true = c f[s] exp(-Lsuf[s]) * Gterm; stored frame e^{-L}
+            a = lnc + math.log(f[s]) - Lsuf[s] - L
+            if a > 700.0:
+                # the seed dwarfs the carried rows: move the frame to the
+                # seed instead of clipping its weight (a clip here booked
+                # e^(a - 700) too little in the ledger -- silent mass loss
+                # for every shorter length, 26 Oct 2026 review)
+                row = row * math.exp(-a) + Gterm
+                L = L + a
+            elif a > -700.0:                    # else negligible vs register
+                row = row + math.exp(a) * Gterm
+        mx = row.max()
+        if mx > BIG or (0.0 < mx < 1.0 / BIG):
+            row = row / mx
+            L = L + math.log(mx)
+        Ab[s] = row; Lb[s] = L
+
+    per = {}
+    def add(mon, arr):
+        per[mon] = per.get(mon, 0.0) + arr
+    # density: phi_s = exp(LTOT + Lb[s+1]) * GF[s]*<Ab[s+1]>/mfwd[s+1] --
+    # c enters ONCE, through the backward seeds (the restricted code's
+    # sigma enters once through the row weights instead; putting c in both
+    # was the first bug the far-field anchor caught)
+    SB = lat.site_average_many(lat.set_bounds_many(Ab[2:nmax + 2]))
+    lnw = (LTOT + Lb[2:nmax + 2]) - lnm[2:nmax + 2]
+    w = np.exp(np.minimum(lnw, 700.0))          # row weights, s = 1..nmax
+    C = GF[1:nmax + 1] * SB                     # (nmax, M)
+    # a row weight beyond e^700 is physical when the stored stem and
+    # backward rows peak apart (their product max is < e^-700): those rows
+    # get the composition law's exact treatment (_beyond_rows; direct
+    # densities, no 1/G1, at most nmax terms) instead of a silent clip
+    hi = np.flatnonzero(lnw > 700.0)
+    if hi.size:
+        w[hi] = 0.0
+        rows = _beyond_rows(lnw[hi], GF[1:nmax + 1][hi], SB[hi],
+                            _composition_caps(nmax, 0.0)[1])
+        for r, k in zip(rows, hi):              # row k is length s = k + 1
+            add(pre_mons[k] if k < P else bmon, r)
+    for s in range(1, P + 1):
+        add(pre_mons[s - 1], w[s - 1] * C[s - 1])
+    add(bmon, w[P:] @ C[P:])
+    # terminal-segment density: chain ends at total length n = s+1 pair
+    # Gterm with the forward stem at s; per-row scalar exp as above
+    Fterm = np.zeros(M)
+    for s in range(1, nmax):
+        if f[s + 1] > 0:
+            # true weight c f[s+1] * P_s = c f[s+1] exp(LTOT - Lsuf[s] - lnm[s+1]... )
+            lw = lnc + math.log(f[s + 1]) + (LTOT - Lsuf[s + 1] - lnm[s + 1])
+            # (an overflow guard only: GF[s] has max 1, so lw > 700 would
+            # mean a terminal density >> 1 -- never a physical state)
+            Fterm += math.exp(min(lw, 700.0)) * GF[s]
+    ft = lat.site_average(lat.set_bounds(Fterm))
+    add(term_mon, Gterm * ft)
+    return per, c
+
+
 class Molecule:
     def __init__(self, name, params, segments, lat, composition):
         self.name = name
@@ -748,13 +1142,63 @@ class Molecule:
                 "freedom : restricted (as in Namics)")
         self._Gf = None         # propagator buffers, reused between calls
         self._Gb = None
-        # only monodisperse chains are supported; dispersity : 1.0 is the
-        # monodisperse default and is accepted silently
-        if float(last(params, "dispersity", 1.0)) > 1.0 + 1e-9:
+        # polydispersity: dispersity > 1 distributes the backbone block
+        # length (one-pass propagation, see onepass_brush/onepass_free).
+        # dispersity : 1.0 (the default) leaves every path bit-identical.
+        self.dispersity = float(last(params, "dispersity", 1.0))
+        if not self.dispersity >= 1.0:
+            raise ValueError(f"mol {name}: dispersity : {self.dispersity:g} "
+                             "must be >= 1 (Mw/Mn; 1 = monodisperse)")
+        # `mol : X : distribution : <kind>` (default schulz_zimm).
+        # poisson/flory have a DETERMINED dispersity and make the chain
+        # polydisperse by the keyword alone; a contradicting `dispersity`
+        # is warned about and ignored (never silently wrong).
+        self.dist_kind = str(last(params, "distribution",
+                                  "schulz_zimm")).strip().lower()
+        if self.dist_kind not in _DISTRIBUTIONS:
+            raise ValueError(
+                f"mol {name}: distribution '{self.dist_kind}' not known "
+                f"(available: schulz_zimm, lognormal, normal/gaussian, "
+                "poisson, flory)")
+        _, _needs_pdi = _DISTRIBUTIONS[self.dist_kind]
+        if not _needs_pdi and self.dispersity > 1.0 + 1e-9:
+            print(f"  warning: mol {name}: distribution "
+                  f"'{self.dist_kind}' has a DETERMINED dispersity; the "
+                  f"declared 'dispersity : {self.dispersity:g}' is ignored "
+                  "(the realized PDI is in the kal Mn/Mw/PDI columns)")
+        # `mol : X : tail_tolerance : eps`: size the length window so that
+        # at most a fraction eps of the distributed block's WEIGHT (sum m
+        # f(m)) lies beyond it, instead of the default 6*Mn+60. Absent =
+        # the default window.
+        tt = last(params, "tail_tolerance")
+        self.tail_tolerance = None if tt is None else float(tt)
+        if self.tail_tolerance is not None and not (
+                0.0 < self.tail_tolerance < 1.0):
+            raise ValueError(
+                f"mol {name}: tail_tolerance : {tt} must lie strictly "
+                "between 0 and 1 (the weight fraction of the distributed "
+                "block allowed beyond the length window, e.g. 1e-8)")
+        self.poly = (self.dispersity > 1.0 + 1e-9) or not _needs_pdi
+        if self.tail_tolerance is not None and not self.poly:
+            print(f"  warning: mol {name}: tail_tolerance is ignored -- the "
+                  "chain length is not distributed (dispersity 1)")
+        if self.poly and self.tree is not None:
             raise NotImplementedError(
-                f"mol {name}: dispersity (polydisperse chains) is not "
-                "supported in PySFBox; enumerate the chain lengths as "
-                "separate mol blocks")
+                f"mol {name}: dispersity on a branched molecule is not "
+                "supported (one distributed block per molecule, linear "
+                "chains only)")
+        if self.poly and getattr(lat, "gradients", 1) > 1:
+            raise NotImplementedError(
+                f"mol {name}: dispersity on a {lat.gradients}-gradient "
+                "lattice is not supported in this release (polydisperse "
+                "chains run on 1-gradient lattices); use gradients : 1")
+        if self.poly:
+            self._setup_poly()
+            if last(params, "theta") is None and self.n:
+                # `mol : X : n` counts MOLECULES: the amount is n times the
+                # REALIZED number-average length Nn (theta = n*N above used
+                # the declared segment count)
+                self.theta = self.n * self.N
         # chain stiffness: only Markov : 1 (fully flexible chains) is
         # supported, at both lat and mol level
         markov = int(float(last(params, "Markov", getattr(lat, "markov", 1))))
@@ -772,6 +1216,443 @@ class Molecule:
             raise NotImplementedError(
                 f"mol {name}: ring molecules (mol : {name} : ring : true) "
                 "are not supported in PySFBox; use the C++ Namics")
+
+    def _setup_poly(self):
+        """Set up a polydisperse grafted brush: distribute the backbone (the
+        block with the most segments); fixed prefix before it (the grafting
+        block) and an optional single terminal segment after it."""
+        if self.freedom not in ("restricted", "free"):
+            raise NotImplementedError(
+                f"mol {self.name}: polydispersity is supported for "
+                "freedom:restricted (grafted/pinned, theta bookkeeping) and "
+                "freedom:free (phibulk bookkeeping) chains -- not "
+                f"'{self.freedom}'")
+        di = int(np.argmax([n for _, n in self.blocks]))
+        self.dist_mon, Nn_block = self.blocks[di]
+        pre = [m for mon, n in self.blocks[:di] for m in [mon] * n]
+        suf = [m for mon, n in self.blocks[di + 1:] for m in [mon] * n]
+        if len(suf) > 1:
+            raise NotImplementedError(
+                f"mol {self.name}: polydisperse with a multi-segment tail "
+                f"({suf}) is not supported yet; use a single terminal "
+                "segment, or enumerate the lengths as separate mol blocks")
+        total_dist = False
+        if not pre:
+            # polydisperse HOMOPOLYMER (e.g. (A)100 + distribution), free OR
+            # floating restricted (theta-specified; 30 Jul 2026): no graft
+            # block exists
+            # or is needed -- the first backbone segment seeds the
+            # propagation stem (P = 1) and the DECLARED distribution applies
+            # to the WHOLE distributed block directly (block lengths <= P
+            # mass clipped + renormalised; realized moments in the kal/.dist
+            # as always). A block + single tail, (A)50(X)1, is the same: the
+            # distribution is the A block's, shifted up by the tail S below
+            # -- the declared block length stays the block's Mn, exactly
+            # like the prefix-first spelling (X)1(A)50 (review 6 Oct 2026:
+            # the total-length reading moved Mn by one segment).
+            # A GRAFTED restricted brush still needs its pinned graft block
+            # -- without one the chain simply floats, carrying the implied
+            # per-length bulk sum theta_n/GN_n.
+            if Nn_block < 2:
+                raise NotImplementedError(
+                    f"mol {self.name}: dispersity on a block of length "
+                    f"{Nn_block} that starts the chain: a distributed block "
+                    "needs at least 2 segments (one seeds the propagation "
+                    "stem); declare the mean block length instead")
+            pre = [self.dist_mon]
+            total_dist = True
+        self._pre_mons = pre
+        self._term_mon = suf[0] if suf else self.dist_mon
+        P, S = len(pre), (1 if suf else 0)
+        # distribute the backbone block length m (mean = Nn_block, given PDI),
+        # then chain length N = P + m + S.
+        # SUPPORT WINDOW / CLIPPING (documented 21 Jul 2026): the SZ number
+        # distribution is evaluated on m = 1 .. 6*Mn+60 only -- the one-pass
+        # propagator cost SCALES WITH nmax, so the window is an
+        # accuracy-vs-cost dial. For PDI <= ~1.5 (gamma shape k >= 2) the
+        # clipped tail is ~e-12 of the mass (negligible); for PDI -> 2
+        # (k -> 1, exponential-like) the tail beyond 6*Mn still holds ~0.25%
+        # of the NUMBER but disproportionate WEIGHT (long chains dominate
+        # Mw), so declared PDI 2.0 realizes ~1.95 (block Mn 50; the
+        # shortfall grows with Mn towards its 6*Mn limit). The realized
+        # moments are exposed as kal Mn/Mw/Mz/PDI and the .dist file; the
+        # warning below fires, for every kind, when the shortfall against
+        # the kind's own unclipped PDI exceeds 0.1%. Capturing a PDI-2 tail to
+        # weight-mass 1e-8 would need a ~20*Mn window (~3x propagation
+        # cost) -- that fidelity is opt-in per molecule, `tail_tolerance`
+        # (below), rather than a wider default for everyone.
+        trial = int(Nn_block * 6 + 60)
+        nmin_b = (P + 1) if total_dist else 1
+        tol = self.tail_tolerance
+        if tol is not None:
+            trial = _tail_window(self.dist_kind, Nn_block, self.dispersity,
+                                 trial, nmin_b, tol, self.name)
+        # total_dist (no prefix): the declared distribution is that of the
+        # WHOLE block incl. its stem seed, clipped to lengths > P and
+        # renormalised by the generator's nmin, then shifted up by the tail
+        # S; otherwise it distributes the backbone after the prefix and is
+        # shifted up by P+S below.
+        fb = make_distribution(self.dist_kind, Nn_block, self.dispersity,
+                               trial, nmin=nmin_b)
+        mn_real, pdi_real = _dist_moments(fb)
+        # the same generator WITHOUT the window (review 27 Oct 2026, #46):
+        # the window warning compares against the untruncated PDI of the
+        # kind itself, so flory/poisson (no declared dispersity) and the
+        # total_dist renormalisation are covered, and a shift that is NOT
+        # the window's (the n >= nmin cut of a broad normal, the integer
+        # discretisation of a Schulz-Zimm near k = 1) gets its own note
+        # instead of being blamed on the window
+        mn_full, pdi_full, full_ok = _untruncated_moments(
+            self.dist_kind, Nn_block, self.dispersity, trial, nmin_b)
+        if pdi_full - pdi_real > 1e-3 * pdi_full:
+            win = (f"tail_tolerance {tol:g}: {trial}" if tol is not None
+                   else f"6*Mn+60 = {trial}")
+            print(f"  warning: mol {self.name}: the length-distribution "
+                  f"window ({win}) clips the tail of the "
+                  f"{self.dist_kind} distribution: the REALIZED block PDI "
+                  f"is {pdi_real:.4f} and Mn {mn_real:.4g}, where the "
+                  "unclipped distribution has PDI "
+                  f"{'' if full_ok else '>= '}{pdi_full:.4f} and Mn "
+                  f"{mn_full:.4g} (see the kal Mn/Mw/PDI columns and the "
+                  ".dist output for the distribution actually used). For "
+                  f"the full tail set 'mol : {self.name} : tail_tolerance "
+                  ": 1e-8' (the weight fraction allowed beyond the window; "
+                  "the propagation cost grows with the window)")
+        # MOMENT NOTE, every kind (audit 9 Dec 2026, MOD-1): the unclipped
+        # generator on lengths >= nmin_b against the declared block Mn and
+        # the declared PDI (dispersity kinds) or the kind's own documented
+        # PDI on lengths >= 1 (flory 2 - 1/Mn, poisson 1 + (Mn-1)/Mn^2):
+        # flory/poisson keep their Mn on a cut support (make_distribution
+        # shifts them), but a mean-only distribution on lengths >= 2 is
+        # narrower than the documented one
+        if _DISTRIBUTIONS[self.dist_kind][1]:
+            pdi_ref, ref_ok = self.dispersity, True
+        else:
+            _, pdi_ref, ref_ok = _untruncated_moments(
+                self.dist_kind, Nn_block, self.dispersity, trial, 1)
+        mn_off = abs(mn_full - Nn_block) > 1e-3 * Nn_block
+        pdi_off = ref_ok and abs(pdi_full - pdi_ref) > 1e-3 * pdi_ref
+        if full_ok and (mn_off or pdi_off):
+            what = ("declared" if _DISTRIBUTIONS[self.dist_kind][1]
+                    else f"{self.dist_kind} on lengths >= 1")
+            print(f"  note: mol {self.name}: the {self.dist_kind} "
+                  f"distribution on whole block lengths >= {nmin_b} has "
+                  f"PDI {pdi_full:.4f} and Mn {mn_full:.4g} before any "
+                  f"window clip, not the {what} PDI {pdi_ref:.4f} and the "
+                  f"declared Mn {Nn_block:g}: the cut at the shortest "
+                  "length and the integer lengths shift the moments (the "
+                  "kal Mn/Mw/PDI columns and the .dist output report the "
+                  "distribution actually used)")
+        if total_dist:
+            fN = np.zeros(len(fb) + S)      # block length + optional tail
+            fN[S:] = fb
+        else:
+            fN = np.zeros(P + (len(fb) - 1) + S + 1)
+            idx = np.where(fb > 0)[0]
+            fN[idx + P + S] = fb[idx]
+        # the support prune (lengths below 1e-7 x max f) would cut a fat
+        # tail again at ~16 Mn for a PDI-2 Schulz-Zimm; under a
+        # tail_tolerance the window alone decides the support
+        sup = np.where(fN > (0.0 if tol is not None else 1e-7)
+                       * fN.max())[0]
+        nmax = int(sup.max()) + 2
+        # renormalised after the support cut, so sum f = 1 and theta/Nn is
+        # the chain count of the lengths actually propagated
+        self.f = fN[:nmax + 1] / fN[:nmax + 1].sum()
+        self.nmax = nmax
+        self.Nn = float(np.dot(np.arange(len(self.f)), self.f))
+        self.N = self.Nn                            # report number-average
+        # FLOATING restricted implied bulk (phib, chain density), stashed by
+        # _compute_phi_poly each iteration for _update_bulk (lag-free)
+        self._poly_pb = 0.0
+        self._poly_cb = 0.0
+
+    def _compute_phi_poly(self, G1):
+        if self.freedom == "free":
+            per, _ = onepass_free(
+                self.lat, [G1[m] for m in self._pre_mons],
+                G1[self.dist_mon], G1[self._term_mon], self.f, self.phibulk,
+                self._pre_mons, self.dist_mon, self._term_mon)
+        else:
+            per, _, lnGN_n = onepass_brush(
+                self.lat, [G1[m] for m in self._pre_mons],
+                G1[self.dist_mon], G1[self._term_mon], self.f, self.theta,
+                self._pre_mons, self.dist_mon, self._term_mon)
+            # FLOATING restricted (no pin): stash the per-length implied
+            # bulk sum_n theta_n/GN_n and the bulk chain density
+            # sum_n theta_n/(n GN_n) for _update_bulk -- evaluated from the
+            # SAME stem as the density, so the bulk references are
+            # lag-free.
+            # Per-length exponents capped like the monodisperse implied-bulk
+            # cap; field-killed lengths (lnGN NaN) masked like the
+            # monodisperse isfinite(lnGN) guard.
+            if not self.has_pinned and self.theta > 0:
+                sup = np.where(self.f > 0)[0]
+                sup = sup[np.isfinite(lnGN_n[sup])]
+                n = sup.astype(float)
+                ln_pb = (np.log(self.theta * self.f[sup] * n / self.Nn)
+                         - lnGN_n[sup])
+                pb_n = np.exp(np.minimum(ln_pb, 300.0))
+                self._poly_pb = float(pb_n.sum())
+                self._poly_cb = float((pb_n / n).sum())
+            else:
+                self._poly_pb = self._poly_cb = 0.0
+        self.phi_per_seg = per
+        self.phi = sum(per.values(), np.zeros(self.lat.M))
+        self.GN, self.lnGN = 1.0, 0.0   # free poly: mixture convention
+        if self.freedom != "free" and self.theta > 0:
+            # RESTRICTED poly (grafted or floating): the exact effective
+            # partition function for the thermodynamics (4 Oct 2026). Each
+            # length is its own restricted species, so the translational
+            # term of F is sum_n n_n ln(theta_n/GN_n) and the molecule's mu
+            # is the number average of the per-length mu_n; both are what
+            # free_energy/chemical_potential produce from ONE
+            #   lnGN_eff = ln theta - sum_n f_n ln(theta_n / GN_n)
+            # (f_n number fractions, theta_n = theta f_n n / Nn). The earlier
+            # placeholder lnGN = 0 broke dF/dn = mu and F = Omega + sum n mu
+            # by an O(1) constant per chain (measured 4.6 kT on a grafted
+            # Schulz-Zimm brush), and shifted the free energy of every
+            # OTHER molecule's exchange in the same system.
+            sup = np.where(self.f > 0)[0]
+            sup = sup[np.isfinite(lnGN_n[sup])]
+            if sup.size:
+                fs = self.f[sup] / self.f[sup].sum()
+                n = sup.astype(float)
+                ln_theta_n = np.log(self.theta * fs * n / np.dot(fs, n))
+                self.lnGN = float(np.log(self.theta)
+                                  - np.dot(fs, ln_theta_n - lnGN_n[sup]))
+                self.GN = float(np.exp(min(self.lnGN, 700.0)))
+        self._G1_poly = G1              # kept for phi_of_length (resolve)
+        return self.phi
+
+    def dual_distributions(self):
+        """SYSTEM vs BULK length distributions of a polydisperse molecule
+        (PySFBox extension, 30 Jul 2026). A polydisperse molecule has TWO
+        distinct distributions: what is IN THE SYSTEM (theta_n = integral
+        of the length-n density) and what is IN THE BULK/reservoir
+        (phib_n at the far field). The input declares ONE of them --
+        freedom:restricted declares the SYSTEM side (theta_n = theta*w(n)
+        fixed), freedom:free declares the BULK side (phib_n =
+        phibulk*w(n)) -- and fractionation makes the other differ (an
+        adsorbing system enriches in long chains; the bulk of a
+        restricted solution enriches in short ones). The OTHER side
+        follows from the per-length partition functions GN_n that the
+        forward stem already produces:
+
+            free:        theta_n = c * f(n) * GN_n     (c = phibulk/Nn)
+            restricted:  phib_n  = theta_n / GN_n      (theta_n = theta*w(n))
+
+        Output-time only (one forward stem in the stashed converged field
+        `_G1_poly`; no residual-path involvement). Returns a dict with the
+        support `n`, the declared number fractions `f`, and both realized
+        sides as number fractions (f_sys, f_bulk) and weight fractions
+        (w_sys, w_bulk), plus `theta_n` and `phib_n`. Log-domain
+        throughout (lnGN_n can be huge/tiny in strong fields).
+
+        PINNED/GRAFTED restricted molecules (kal phibulk 0, no far field):
+        every chain carries exactly one anchoring segment, whose weight in
+        the pinned layer is a length-independent factor of GN_n, so f_bulk
+        / w_bulk are the length distribution of the reservoir in exchange
+        equilibrium with the brush through a length-independent anchoring
+        (grafting-to fractionation) -- the limit of a floating molecule
+        adsorbed by its end as its real phibulk vanishes (review 27 Oct
+        2026, #72). The ABSOLUTE
+        phib_n then carries an arbitrary length-independent factor; only
+        the normalised distribution is defined."""
+        if not self.poly:
+            raise ValueError(f"mol {self.name}: dual_distributions needs a "
+                             "polydisperse molecule")
+        cached = getattr(self, "_dual_cache", None)
+        if cached is not None and cached[0] is self._G1_poly:
+            return cached[1]
+        G1 = self._G1_poly
+        lat = self.lat
+        f = self.f
+        nmax = len(f) - 1
+        P = len(self._pre_mons)
+        GF_pre = [G1[m] for m in self._pre_mons]
+        GB = G1[self.dist_mon]
+        Gterm = G1[self._term_mon]
+        # forward stem (as in the passes) + per-length lnGN at the support;
+        # default ghost fills, lattice-agnostic (see onepass_brush)
+        GF_prev = GF_pre[0]
+        lnprod = 0.0                      # sum_{k<=s-1} ln m_k
+        lnGN = np.full(nmax + 1, np.nan)
+        if lat.fjc == 1 and not (Gterm is GB):
+            wvec = lat.L * lat.site_average(lat.set_bounds(Gterm))
+        else:
+            wvec = None
+        for s in range(2, nmax + 1):
+            g = lat.propagate(GF_prev, GF_pre[s - 1] if s <= P else GB)
+            mm = g.max(); mm = mm if (mm > 0 and np.isfinite(mm)) else 1.0
+            if f[s] > 0:
+                if Gterm is GB:
+                    v = mm * lat.weighted_sum(g / mm)
+                elif wvec is not None:
+                    v = float(np.dot(wvec, GF_prev))
+                else:
+                    v = lat.weighted_sum(lat.propagate(GF_prev, Gterm))
+                lnGN[s] = math.log(max(v, 1e-300)) + lnprod
+            GF_prev = g / mm
+            lnprod += math.log(mm)
+        sup = np.where(f > 0)[0]
+        sup = sup[np.isfinite(lnGN[sup])]
+        n = sup.astype(float)
+        lnf = np.log(f[sup])
+        Nn = self.Nn
+        out = {"n": sup, "f": f[sup] / f[sup].sum(), "lnGN_n": lnGN[sup]}
+        if self.freedom == "free":
+            # theta_n = c f(n) * n * GN_n: each of the n position terms of
+            # phi_n integrates to the SAME chain partition function GN_n
+            # (the missing factor n was caught by the theta_n == integral
+            # phi_of_length identity at first run: rel dev exactly 1-1/n)
+            c = self.phibulk / Nn
+            ln_th = (math.log(max(c, 1e-300)) + lnf + np.log(n)
+                     + lnGN[sup])
+            th = np.exp(ln_th - ln_th.max())          # relative theta_n
+            theta_n = th * math.exp(min(ln_th.max(), 700.0))
+            phib_n = self.phibulk * f[sup] * n / Nn   # declared side
+        else:
+            # theta_n = sigma * f(n) * n, sigma = theta/Nn -- exactly the
+            # one-pass normalization
+            theta_n = self.theta * (f[sup] * n) / Nn
+            with np.errstate(divide="ignore"):    # theta 0: absent, -inf
+                ln_pb = np.log(theta_n) - lnGN[sup]
+            mx = ln_pb.max()
+            phib_n = np.exp(np.clip(ln_pb, mx - 1400.0, 700.0))
+        with np.errstate(invalid="ignore"):       # absent molecule: NaN
+            w_sys = theta_n / theta_n.sum()
+            ns = w_sys / n
+            f_sys = ns / ns.sum()
+        wb = phib_n / phib_n.sum() if phib_n.sum() > 0 else phib_n
+        nb = wb / n
+        f_bulk = nb / nb.sum() if nb.sum() > 0 else nb
+        out.update(theta_n=theta_n, phib_n=phib_n,
+                   f_sys=f_sys, w_sys=w_sys, f_bulk=f_bulk, w_bulk=wb)
+        self._dual_cache = (self._G1_poly, out)
+        return out
+
+    def phi_of_length(self, n):
+        """Per-length density phi_n(z) of the length-n member of a
+        polydisperse brush, in the field of the LAST compute_phi call --
+        the resolve-lengths post-processing (pro : mol : X : phi-<n>,
+        n = TOTAL chain length incl. prefix/terminal, as in the .dist file).
+        Reuses onepass_brush with a delta distribution at n and
+        theta_n = sigma*f[n]*n, so normalisation (sigma*f[n] chains/area)
+        and propagation conventions are inherited from the validated
+        one-pass machinery; by superposition the phi_n over the full
+        support sum back to self.phi. Cost: one length-n chain propagation
+        per call -- cheap for a handful of requested lengths."""
+        if not self.poly:
+            raise ValueError(
+                f"mol {self.name}: phi-<n> per-length profiles need "
+                "'dispersity' > 1 (the chain length is not distributed)")
+        if not 0 <= n < len(self.f) or self.f[n] <= 0:
+            print(f"  warning: mol {self.name}: phi-{n} requested but the "
+                  f"realized length distribution has no chains of total "
+                  f"length {n} (see the .dist output); writing zeros")
+            return np.zeros(self.lat.M)
+        G1 = self._G1_poly
+        fd = np.zeros(n + 1)
+        fd[n] = 1.0
+        if self.freedom == "free":
+            # free normalization: the n-component's bulk fraction is
+            # phibulk*w(n) = phibulk*f[n]*n/Nn (mind the /Nn -- the free
+            # sibling of the restricted theta_n/(n*G_N) trap)
+            pb_n = self.phibulk * self.f[n] * n / self.Nn
+            per, _ = onepass_free(
+                self.lat, [G1[m] for m in self._pre_mons],
+                G1[self.dist_mon], G1[self._term_mon], fd, pb_n,
+                self._pre_mons, self.dist_mon, self._term_mon)
+        else:
+            theta_n = (self.theta / self.Nn) * self.f[n] * n
+            per, _, _ = onepass_brush(
+                self.lat, [G1[m] for m in self._pre_mons],
+                G1[self.dist_mon],
+                G1[self._term_mon], fd, theta_n,
+                self._pre_mons, self.dist_mon, self._term_mon)
+        return sum(per.values(), np.zeros(self.lat.M))
+
+    def chain_density(self):
+        """Chain number density profile sum_n phi_n(z)/n (chains per site),
+        the profile side of the translational term of the grand-potential
+        density. Monodisperse: phi/N. Polydisperse: every length is its own
+        species, so the sum runs per length -- phi/Nn is wrong wherever the
+        local length distribution differs from the sample's (two-phase
+        boxes fractionate; brushes stratify by length). Same one-pass with
+        the number fractions reweighted f_n -> f_n/n: the pass sets its
+        chain normalisation from the reweighted Nn' = sum_n n (f_n/n), so
+        the result is rescaled by Nn'/Nn. Cached per field (like
+        dual_distributions); post-processing only, never on the residual
+        path (found by a collaborator, 6 Oct 2026)."""
+        if not getattr(self, "poly", False):
+            return self.phi / self.N
+        cached = getattr(self, "_nu_cache", None)
+        if cached is not None and cached[0] is self._G1_poly:
+            return cached[1]
+        G1 = self._G1_poly
+        n = np.arange(len(self.f), dtype=float)
+        fw = np.zeros_like(self.f)
+        fw[1:] = self.f[1:] / n[1:]
+        scale = float(np.dot(n, fw)) / self.Nn     # = Nn' / Nn
+        if self.freedom == "free":
+            per, _ = onepass_free(
+                self.lat, [G1[m] for m in self._pre_mons],
+                G1[self.dist_mon], G1[self._term_mon], fw, self.phibulk,
+                self._pre_mons, self.dist_mon, self._term_mon)
+        else:
+            per, _, _ = onepass_brush(
+                self.lat, [G1[m] for m in self._pre_mons],
+                G1[self.dist_mon], G1[self._term_mon], fw, self.theta,
+                self._pre_mons, self.dist_mon, self._term_mon)
+        nu = scale * sum(per.values(), np.zeros(self.lat.M))
+        self._nu_cache = (G1, nu)
+        return nu
+
+    def bulk_chain_density(self):
+        """Bulk chain number density sum_n phib_n/n, the reference of
+        chain_density. Equals phibulk/N except for a FLOATING restricted
+        polydisperse molecule, whose implied bulk is fractionated (short
+        chains enrich in the reservoir): there it is the per-length sum
+        _poly_cb that the bulk segment split already uses."""
+        if (getattr(self, "poly", False) and self.freedom == "restricted"
+                and self.phibulk > 0):
+            return self._poly_cb
+        return self.phibulk / self.N
+
+    def poly_composition(self):
+        """REALIZED composition of a polydisperse molecule (review 6 Oct
+        2026). A chain
+        of length n holds c_j(n) = a_j + b_j n segments of type j: the
+        prefix and the optional terminal one each, the distributed block
+        n - P - S. Returns (frac, cov):
+          frac[j]     = <c_j>/Nn, the number-averaged fraction;
+          cov[(j,k)]  = <c_j c_k / n>/Nn - frac[j] frac[k], what the
+                        per-length intramolecular chi reference adds over
+                        frac[j] frac[k] (0 for a homopolymer's own pair).
+        <.> is the number average over f. The declared block counts are
+        NOT the composition: the realized Nn moves with clipping and cuts
+        (e.g. SZ PDI 2), and mu/F built on them broke Legendre by up to
+        0.66 kT per chain."""
+        S = 0 if self._term_mon == self.dist_mon else 1
+        a = {}
+        for mon in self._pre_mons + ([self._term_mon] if S else []):
+            a[mon] = a.get(mon, 0.0) + 1.0
+        a[self.dist_mon] = a.get(self.dist_mon, 0.0) \
+            - (len(self._pre_mons) + S)
+        b = {mon: (1.0 if mon == self.dist_mon else 0.0) for mon in a}
+        n = np.arange(len(self.f), dtype=float)
+        sup = self.f > 0
+        inv_n = float(np.dot(self.f[sup], 1.0 / n[sup]))      # <1/n>
+        Nn = self.Nn
+        frac = {j: (a[j] + b[j] * Nn) / self.N for j in a}
+        cov = {}
+        for j in a:
+            for k in a:
+                pair = (a[j] * a[k] * inv_n + a[j] * b[k] + b[j] * a[k]
+                        + b[j] * b[k] * Nn)                   # <c_j c_k/n>
+                cov[(j, k)] = pair / self.N - frac[j] * frac[k]
+        return frac, cov
 
     def _propagate_chain(self, Gseq, out, forward):
         """One propagation sweep (forward or backward) with LAZY log-domain
@@ -822,6 +1703,8 @@ class Molecule:
         evaluated with one weighted matrix product per same-type run of the
         chain. A palindromic sequence skips the backward sweep entirely
         (Gb[s] = Gf[N-1-s] bit-for-bit)."""
+        if self.poly:
+            return self._compute_phi_poly(G1)
         if self.tree is not None:
             return self._compute_phi_tree(G1)
         lat, N = self.lat, self.N
@@ -1027,7 +1910,19 @@ class Molecule:
         """Average charge per segment (Namics Molecule::Charge): the
         molecule's total valence divided by its chain length. Segments with
         internal states contribute their bulk-average valence
-        sum_s alphabulk_s * v_s (Namics molecule.cpp:1898-1911)."""
+        sum_s alphabulk_s * v_s (Namics molecule.cpp:1898-1911).
+        POLYDISPERSE molecules use the realized expected composition
+        (prefix + mean backbone + optional terminal, over the realized Nn):
+        the declared sequence does not hold Nn segments."""
+        if self.poly:
+            segs = {s.name: s for s in self.seq}
+            P = len(self._pre_mons)
+            S = 0 if self._term_mon == self.dist_mon else 1
+            v = sum(segs[nm].mean_valence() for nm in self._pre_mons)
+            v += (self.N - P - S) * segs[self.dist_mon].mean_valence()
+            if S:
+                v += segs[self._term_mon].mean_valence()
+            return v / self.N
         return sum(s.mean_valence() for s in self.seq) / self.N
 
     # observables (Namics names)
