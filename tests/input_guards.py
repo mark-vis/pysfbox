@@ -30,7 +30,10 @@ as an 'interior electrode' at the first residual (28 Oct 2026); [P]
 polydispersity (synced from pysfbox-dev, 9 Dec 2026): the scope gates of
 `dispersity`/`distribution`/`tail_tolerance`, critical_ratio on a
 polydisperse delta molecule, and the mean-only distributions keeping the
-declared block Mn on a cut support (dev audit MOD-1).
+declared block Mn on a cut support (dev audit MOD-1); [S] seg_size (synced
+from pysfbox-dev, 9 Dec 2026): keyword values and the mixed-size chain
+gates (branched, polydisperse, curved, simple_cubic, N-D, the bond-span
+window).
 """
 import contextlib
 import io
@@ -1097,6 +1100,77 @@ check("flory (A)10: the moment note names the PDI against flory on "
       "lengths >= 1", "note: mol p: the flory distribution on whole block "
       "lengths >= 2" in out.getvalue() and "1.9000" in out.getvalue(),
       out.getvalue())
+
+print("[S] seg_size: keyword values and the mixed-size chain gates")
+MIX = """
+lat : flat : n_layers : 20
+lat : flat : geometry : planar
+lat : flat : lattice_type : hexagonal
+lat : flat : FJC_choices : 5
+mon : A : freedom : free
+mon : D : freedom : free
+mon : D : seg_size : 0.5
+mon : W : freedom : free
+mol : pol : composition : (A)3(D)4(A)3
+mol : pol : freedom : restricted
+mol : pol : theta : 2.0
+mol : water : composition : (W)1
+mol : water : freedom : solvent
+"""
+builds("mixed-size chain, planar hexagonal FJC_choices 5", MIX)
+raises("seg_size <= 0", sub(WALL, "mon : W : freedom : free",
+       "mon : W : freedom : free\nmon : W : seg_size : -0.5"),
+       ValueError, ["seg_size must be positive"])
+out = io.StringIO()
+with contextlib.redirect_stdout(out):
+    s_ = System(read_input(write(sub(WALL, "mon : S : freedom : frozen",
+                                     "mon : S : freedom : frozen\n"
+                                     "mon : S : seg_size : 0.5")))[-1])
+check("seg_size on a frozen segment: warned and ignored",
+      "FROZEN segment is ignored" in out.getvalue()
+      and s_.segments["S"].size == 1.0, out.getvalue())
+s_ = build(sub(WALL, "mon : W : freedom : free",
+               "mon : W : freedom : free\nmon : W : seg_size : 0.5"))
+check("sized solvent (seg_size 0.5): Q = v = 1/8",
+      s_.molecules["water"].Q == 0.125, str(s_.molecules["water"].Q))
+builds("sized single-segment solvent on a spherical lattice",
+       sub(sub(WALL, "geometry : planar", "geometry : spherical"),
+           "mon : W : freedom : free",
+           "mon : W : freedom : free\nmon : W : seg_size : 0.5"))
+raises("mixed sizes in a branched molecule",
+       sub(MIX, "(A)3(D)4(A)3", "(A)3[(D)2](A)3"),
+       NotImplementedError, ["BRANCHED or POLYDISPERSE"])
+raises("mixed sizes in a polydisperse molecule",
+       sub(sub(MIX, "(A)3(D)4(A)3", "(D)1(A)8"), "mol : pol : theta : 2.0",
+           "mol : pol : theta : 2.0\nmol : pol : dispersity : 1.3"),
+       NotImplementedError, ["BRANCHED or POLYDISPERSE"])
+raises("mixed sizes on a curved lattice",
+       sub(MIX, "geometry : planar", "geometry : cylindrical"),
+       NotImplementedError, ["planar-only"])
+raises("mixed sizes on the simple_cubic lattice",
+       sub(sub(MIX, "lattice_type : hexagonal", "lattice_type : simple_cubic"),
+           "FJC_choices : 5", "FJC_choices : 3"),
+       NotImplementedError, ["lattice_type : hexagonal"])
+raises("a bond the lattice cannot resolve (span < 1)",
+       sub(MIX, "FJC_choices : 5", "FJC_choices : 3"),
+       NotImplementedError, ["span", "FJC_choices >= 5"])
+raises("a chain segment larger than b (span > fjc)",
+       sub(MIX, "seg_size : 0.5", "seg_size : 1.5"),
+       NotImplementedError, ["span", "deeper ghost layer"])
+raises("mixed sizes on a 2-gradient lattice", """
+lat : flat : gradients : 2
+lat : flat : n_layers_x : 6
+lat : flat : n_layers_y : 10
+mon : A : freedom : free
+mon : D : freedom : free
+mon : D : seg_size : 0.5
+mon : W : freedom : free
+mol : pol : composition : (A)3(D)4(A)3
+mol : pol : freedom : restricted
+mol : pol : theta : 2.0
+mol : water : composition : (W)1
+mol : water : freedom : solvent
+""", NotImplementedError, ["gradients : 1"])
 
 print(f"all done ({failures} failure(s))")
 

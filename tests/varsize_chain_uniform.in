@@ -1,0 +1,50 @@
+// MIXED-SIZE CHAIN uniform-box anchor (synced from pysfbox-dev). A
+// mirror-mirror box holds only the homogeneous bulk, so it must converge
+// in 0 iterations with phi = phi_b and Omega = 0 -- which holds only if
+// the bulk segment references split a chain's phi_b by VOLUME fraction
+// v_X n_X/Q (a count split n_X/N leaves a species-dependent constant chi
+// field: phi drifted 0.1 -> 0.1274).
+// Start 1: free chain at phi_b 0.1; mu = -3.528835092994046 is the
+// sized-FH value (mu_chain - Q mu_W checked against Q df/dphi by finite
+// differences). Start 2: the same chain RESTRICTED and declared by
+// `n : 0.3` -- the amount is theta = n*Q = 0.3*6.75 = 2.025, kal n reads
+// 0.3 back, phi = theta/20 uniform.
+lat : NN : n_layers : 20
+lat : NN : geometry : planar
+lat : NN : lattice_type : hexagonal
+lat : NN : FJC_choices : 5
+lat : NN : lowerbound : mirror
+lat : NN : upperbound : mirror
+
+mon : A : freedom : free
+mon : A : chi_W : 0.8
+mon : D : freedom : free
+mon : D : seg_size : 0.5
+mon : D : chi_W : 0.1
+mon : W : freedom : free
+
+mol : chain : composition : (A)3(D)6(A)3
+mol : chain : freedom : free
+mol : chain : phibulk : 0.1
+
+mol : W : composition : (W)1
+mol : W : freedom : solvent
+
+newton : n : tolerance : 1e-10
+
+output : kal : append : false
+kal : mol : chain : theta
+kal : mol : chain : n
+kal : mol : chain : phibulk
+kal : mol : chain : phiM
+kal : mol : chain : mu
+kal : mol : W : mu
+kal : sys : NN : free_energy
+kal : sys : NN : grand_potential
+
+start
+
+mol : chain : freedom : restricted
+mol : chain : n : 0.3
+
+start

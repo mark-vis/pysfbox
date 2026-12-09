@@ -1,0 +1,55 @@
+// VARIABLE SEGMENT SIZE regression, neutral (seg_size, synced from
+// pysfbox-dev): a SMALL monomeric displacer D (seg_size 0.5 linear ->
+// volume v = 1/8 b^3) competing with a polymer for an adsorbing wall, in
+// a solvent of classic size. Size enters the propagator weight
+// exp(-v w), the molecule count theta/Q, and the F/mu/Omega accounting.
+// Validated (tests/varsize_anchors.py): v=1 reduction bit-identical;
+// uniform-ideal mu == the sized-FH closed form at machine precision
+// (v = 8 and v = 1/8); dF/dtheta == the EXCHANGE potential
+// mu_d/Q_d - mu_s/Q_s; Legendre F = GP + sum n mu; Flory-Huggins
+// binodal: a v=8/v=1 monomer pair demixes onto the hand-solved sized-FH
+// coexistence (chi_c and phi_c shifted by the size asymmetry).
+lat : NN : n_layers : 50
+lat : NN : geometry : planar
+lat : NN : lowerbound : surface
+
+mon : S : freedom : frozen
+mon : S : frozen_range : lowerbound
+mon : A : freedom : free
+mon : A : chi_S : -1.2
+mon : A : chi_W : 0.4
+mon : D : freedom : free
+mon : D : seg_size : 0.5
+mon : D : chi_S : -2.5
+mon : D : chi_W : 0.2
+mon : W : freedom : free
+
+mol : pol : composition : (A)30
+mol : pol : freedom : restricted
+mol : pol : theta : 2.0
+
+mol : dis : composition : (D)1
+mol : dis : freedom : free
+mol : dis : phibulk : 0.02
+
+mol : W : composition : (W)1
+mol : W : freedom : solvent
+
+newton : n : tolerance : 1e-9
+
+output : kal : append : false
+kal : mol : pol : theta
+kal : mol : pol : mu
+kal : mol : dis : theta
+kal : mol : dis : theta_exc
+kal : mol : dis : n
+kal : mol : dis : mu
+kal : mol : W : mu
+kal : sys : NN : free_energy
+kal : sys : NN : grand_potential
+
+output : pro : append : false
+pro : mol : pol : phi
+pro : mol : dis : phi
+
+start
