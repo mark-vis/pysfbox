@@ -26,14 +26,12 @@ snap, [F44] alphabulk anchors, [F25] the range keyword follows the freedom,
 [F56] missing n_layers/composition, [F57] numbers and alias scope
 (newton/sys substitution, the unparseable-newton-value warning); [E] a
 fixed-potential electrode on a refined lattice is refused at build, not
-as an 'interior electrode' at the first residual (28 Oct 2026); [P]
-polydispersity (synced from pysfbox-dev, 9 Dec 2026): the scope gates of
-`dispersity`/`distribution`/`tail_tolerance`, critical_ratio on a
+as an 'interior electrode' at the first residual (28 Oct 2026); [O] two
+frozen segments whose interior frozen_range values overlap (11 Nov 2026);
+[P] polydispersity (synced from pysfbox-dev, 9 Dec 2026): the scope gates
+of `dispersity`/`distribution`/`tail_tolerance`, critical_ratio on a
 polydisperse delta molecule, and the mean-only distributions keeping the
 declared block Mn on a cut support (dev audit MOD-1).
-
-as an 'interior electrode' at the first residual (28 Oct 2026); [O] two
-frozen segments whose interior frozen_range values overlap (11 Nov 2026).
 """
 import contextlib
 import io
