@@ -1,0 +1,40 @@
+// Sized-solvent COLLAPSED brush (30 Sep 2026): a bimodal brush in a poor
+// solvent whose molecules are v = 0.2 of a lattice site. The per-site chi is
+// chi'/v (chi' = 1.9 per solvent molecule here), so the polymer -> solvent
+// Jacobian block is O(10) and the identity-started pseudohessian stalls;
+// the cascade's sized-system dense-Newton rescue (densenewton.py) converges
+// it. Reference cross-checked against an exact-Jacobian Newton solve in
+// the development version (same fixed point to 1e-9) -- no Namics oracle
+// for seg_size.
+lat : flat : gradients : 1
+lat : flat : n_layers : 60
+lat : flat : geometry : planar
+lat : flat : lattice_type : hexagonal
+lat : flat : lowerbound : surface
+lat : flat : upperbound : mirror
+mon : Surf : freedom : frozen
+mon : Surf : frozen_range : lowerbound
+mon : X : freedom : pinned
+mon : X : pinned_range : 1;1
+mon : A : freedom : free
+mon : S : freedom : free
+mon : S : seg_size : 0.585
+mon : A : chi_S : 9.5
+mon : X : chi_S : 9.5
+mol : solv : composition : (S)1
+mol : solv : freedom : solvent
+mol : poly1 : freedom : restricted
+mol : poly1 : composition : (X)1(A)10
+mol : poly1 : theta : 2.0
+mol : poly2 : freedom : restricted
+mol : poly2 : composition : (X)1(A)60
+mol : poly2 : theta : 6.0
+newton : isaac : tolerance : 1e-7
+newton : isaac : iterationlimit : 1000
+output : kal : append : false
+kal : sys : noname : free_energy
+kal : sys : noname : grand_potential
+kal : mol : * : theta
+output : pro : append : false
+pro : mon : * : phi
+pro : mol : * : phi

@@ -16,6 +16,8 @@ import re
 import numpy as np
 
 from . import progress
+from .densenewton import DENSE_MAX_VARS as _DENSE_NEWTON_MAX_VARS
+from .densenewton import fd_jacobian
 from .inputreader import get_blocks, last, substitute_aliases
 from .lattice import Lattice1D, curved_face_radii
 from .latticend import LatticeND
@@ -70,24 +72,6 @@ class NegativeDensityError(InputAuditError):
 # non-negative weights through a non-negative stencil are >= 0 exactly, so
 # anything beyond rounding means a negative transition weight
 PHI_NEGATIVE_RTOL = 1e-12
-
-
-def fd_jacobian(residual, x, g=None):
-    """Forward-difference Jacobian J[i, j] = d g_i / d x_j of a residual
-    function, one residual evaluation per column.  The step per column is
-    sqrt(eps_machine) * (1 + |x_j|), the JFNK JVP convention."""
-    x = np.asarray(x, dtype=float)
-    if g is None:
-        g = np.asarray(residual(x), dtype=float).ravel()
-    n = x.size
-    J = np.empty((g.size, n))
-    sq = np.sqrt(np.finfo(float).eps)
-    for j in range(n):
-        h = sq * (1.0 + abs(x[j]))
-        xp = x.copy()
-        xp[j] += h
-        J[:, j] = (np.asarray(residual(xp), dtype=float).ravel() - g) / h
-    return J
 
 
 # warnings and notes already printed for this INPUT FILE (avoid per-scan-
@@ -239,6 +223,59 @@ def parse_characteristic_X(spec, mol_names, states, monomer_of_state):
         terms.append((si, sj, hosts[0], n))
     return mols, terms
 
+
+# Newton-step budget of the dense FD-Jacobian Newton (`method : newton` and
+# the sized-system rescue): each step costs n_var + 1 residual evaluations,
+# so it is separate from (and much smaller than) the iteration limit
+DENSE_NEWTON_MAXIT = 300
+
+# once-per-START notes (tags); runner._reset_start_notes clears it at every
+# start, so a var scan prints them once, not once per scan step
+_START_NOTES = set()
+
+
+def _sized_solver_fix(explicit_jfnk, offer_newton=True):
+    """The keyword advice of the sized-system solver hint. offer_newton
+    False: the solve already ran the dense Newton of `method : newton`
+    (explicitly, or as the cascade's sized rescue) from the same guess, or
+    the system is beyond its FD-Jacobian cap -- recommending `method :
+    newton` would only repeat the failure."""
+    if not offer_newton:
+        return ("on a ramp/scan `method : jfnk-warm` with `newton : <name> "
+                ": jfnk_precond : local`, or a continuation in chi or "
+                "seg_size from a state that converges (`method : newton` "
+                "would not help: its dense Newton already ran from this "
+                "guess, or the system is beyond its size cap)")
+    if explicit_jfnk:
+        return ("`newton : <name> : jfnk_precond : local` (or `method : "
+                "newton`)")
+    return ("`method : newton`, or on a ramp/scan `method : jfnk-warm` "
+            "with `jfnk_precond : local`")
+
+
+def _sized_solver_hint(err, explicit_jfnk):
+    """Once per start: the explicit JFNK stage (`method : jfnk` /
+    `jfnk-warm`) stalled on a SIZED (seg_size) system that runs without
+    the local JFNK preconditioner. Advice only -- the cascade continues
+    unchanged. (Not printed when the default cascade's pseudohessian
+    stalls: its sized dense-Newton rescue usually converges those quickly,
+    e.g. tests/varsize_collapsed_brush.in in ~3 s; an unconverged solve
+    carries the same advice in its error.) Small solvents carry per-site
+    chi'/v couplings of order 10-50, and a swollen brush then has dozens
+    of Jacobian eigenvalues with negative real part: the pseudohessian
+    cannot hold even a converged state and bare GMRES stagnates above
+    tolerance (a toluene/methanol brush: ~7 min per step in the fallbacks,
+    which looked like a hang; with `jfnk_precond : local` the whole
+    909-state file ran in ~2 min). What works for one system need not
+    work for another, so this is a printed hint, not a default."""
+    if "sized_solver_hint" in _START_NOTES:
+        return
+    _START_NOTES.add("sized_solver_hint")
+    progress.clear()
+    print(f"  note: JFNK stalled at max|g| = {err:.2e} on a sized "
+          f"(seg_size) system; the fallback cascade continues, but this "
+          f"class (small solvent q, large per-site chi) usually converges "
+          f"much faster with {_sized_solver_fix(explicit_jfnk)}")
 
 
 class _Species:
@@ -1367,6 +1404,68 @@ class System:
         upper = 1.0 if getattr(seg, "on_upper_surface", False) else None
         f = lat.set_bounds(prof, lower_value=lower, upper_value=upper)
         return lat.site_average(f)
+
+    def _local_precond(self, x):
+        """Local species-block preconditioner for JFNK (`newton :
+        jfnk_precond : local`, 5 Oct 2026). Approximates the residual
+        Jacobian by its SAME-SITE part: every species' density responds
+        locally, dphi_k/du_k = -v_k phi_k (exact for single-segment
+        molecules, the ideal-segment estimate for chains), and site averages
+        are taken as identity. With S_p = phi_p/phitot the u-space block is
+
+            B_ik = delta_ik - (D_k/phitot) (chi_ik - sum_p chi_ip S_p),
+            J_ik = B_ik - mean_i B_ik - D_k/phitot^2,
+
+        (the mean is the alpha elimination, the last term the
+        incompressibility row), rescaled to the iterated x = v*u and the
+        v-weighted rows (v = self._it_q, the local `q` below). One S x S
+        solve per site, built at the current iterate. Born for sized
+        solvents: their per-site chi'/v couplings are large AND local,
+        which is what made the unpreconditioned GMRES take 200-550 matvecs
+        per Newton step. Right preconditioning: the root is unchanged,
+        only the Krylov path. Returns v -> M^-1 v."""
+        S = len(self.it_species)
+        M = self.lat.M
+        self.residual(x)                  # refresh phi at x
+        phit = np.where(self.phitot > 1e-12, self.phitot, 1.0)
+        q = self._it_q
+        phi = np.array([sp.phi for sp in self.it_species])        # (S, M)
+        D = -q[:, None] * phi                                      # (S, M)
+        names = [sp.name for sp in self.it_species]
+        chi = np.zeros((S, len(self.partners)))
+        kidx = {}
+        for i, si in enumerate(self.it_species):
+            for j, p in enumerate(self.partners):
+                chi[i, j] = _species_chi(si, p)
+        for j, p in enumerate(self.partners):
+            if p.name in names:
+                kidx[names.index(p.name)] = j
+        Sp = np.array([p.phi for p in self.partners]) / phit       # (P, M)
+        chiS = chi @ Sp                                            # (S, M)
+        chi_ik = np.zeros((S, S))
+        for k, j in kidx.items():
+            chi_ik[:, k] = chi[:, j]
+        # B[m, i, k]
+        B = (np.eye(S)[None, :, :]
+             - (D.T / phit[:, None])[:, None, :]
+             * (chi_ik[None, :, :] - chiS.T[:, :, None]))
+        J = B - B.mean(axis=1, keepdims=True) \
+            - (D.T / phit[:, None] ** 2)[:, None, :]
+        J = J * (q[None, :, None] / q[None, None, :])
+        live = self.ksam > 0
+        J[~live] = np.eye(S)
+        try:
+            Jinv = np.linalg.inv(J)
+        except np.linalg.LinAlgError:
+            Jinv = np.linalg.pinv(J)
+        nf = S * M
+
+        def m_inv(v):
+            out = v.copy()
+            vb = v[:nf].reshape(S, M).T                             # (M, S)
+            out[:nf] = np.einsum("mik,mk->mi", Jinv, vb).T.ravel()
+            return out
+        return m_inv
 
     def residual(self, x):
         lat = self.lat
@@ -2727,12 +2826,20 @@ class System:
     # ---- solver --------------------------------------------------------------
     # the dense pseudohessian stores n^2 Hessian factors and pays O(n^2) work
     # per secant update, so it is the primary only below this many variables
-    # (n_it_species * M); above it we stay with Anderson only.
+    # (n_it_species * M); above it Anderson is the primary of the default
+    # cascade (`method : jfnk` runs the matrix-free Newton-Krylov at any n).
     NEWTON_MAX_VARS = 4000
+
+    # the solver names System.solve accepts (runner._newton_options maps
+    # the .in spellings onto them)
+    NEWTON_METHODS = (None, "pseudohessian", "hessian", "anderson", "newton",
+                      "jfnk", "jfnk-warm")
 
     def solve(self, x0=None, tolerance=1e-7, iterationlimit=1000,
               deltamax=0.1, m_anderson=8, warmup=200, verbose=False,
-              method="pseudohessian", engine=None):
+              method="pseudohessian", engine=None, warm_start=False,
+              jfnk_maxit=None, jfnk_precond=None, krylov_tol=None,
+              krylov_restart=None):
         """Namics-style solver cascade. With the default method (pseudohessian,
         the Namics default) and a problem small enough for its dense Hessian
         (n_var <= NEWTON_MAX_VARS), the translated Namics pseudohessian
@@ -2740,25 +2847,162 @@ class System:
         warm-start guess or from zeros -- exactly like Namics, and typically in
         Namics-like iteration counts. Anderson-accelerated Picard (with a
         damped-Picard warmup on cold starts) is the fallback, and remains the
-        primary for large problems and for explicitly non-default methods.
-        Two final rescue stages handle the stiffest cases: an extended-budget
-        pseudohessian from the original guess, then a one-shot full-Hessian
-        anchor."""
-        # `engine` and any unrecognised `method` are accepted but ignored:
-        # PySFBox runs on pure NumPy, and an unknown method simply uses the
-        # default solver cascade below (the runner notes it). Both give the
-        # same converged result, so this is never silently wrong.
+        primary for large problems and for `method : anderson`.
+        Final rescue stages handle the stiffest cases: an extended-budget
+        pseudohessian from the original guess, a one-shot full-Hessian
+        anchor, and a Newton polish of a near-converged stall.
+
+        SIZED systems (any `seg_size` != 1) get one more stage after the
+        pseudohessian: a dense finite-difference Newton (densenewton.py).
+        The per-site chi of a small solvent is chi'/v, the polymer ->
+        solvent Jacobian block then carries entries of order 10-50, and
+        the identity-started pseudohessian stalls in collapsed states.
+
+        Opt-in methods (PySFBox extensions, not in Namics), all ROOT
+        FINDERS -- they do not branch-follow like the pseudohessian -- and
+        all backed by the cascade above, so a stall is never worse than the
+        default:
+        - `method : newton`: the dense FD-Jacobian Levenberg-Marquardt
+          Newton as the primary (n_var <= densenewton.DENSE_MAX_VARS; above
+          that a note and the default cascade).
+        - `method : jfnk`: the matrix-free Jacobian-free Newton-Krylov
+          (newtonkrylov.py) as the primary of EVERY solve.
+        - `method : jfnk-warm`: JFNK only when `warm_start=True` (the runner
+          sets it for continuation steps: later starts, var-scan steps,
+          search probes); cold/first solves keep the branch-following
+          pseudohessian. Warm continuation starts inside the target basin,
+          which defuses most of the branch-hop risk; a LARGE jolt between
+          starts in a multi-solution landscape can still hop.
+
+        `jfnk_maxit` (`newton : jfnk_maxit`) is the JFNK Newton-step budget
+        (default max(60, iterationlimit // 20)); `jfnk_precond : local`
+        right-preconditions the Krylov solves (System._local_precond);
+        `krylov_tol` / `krylov_restart` set the GMRES forcing term and
+        restart length (defaults 0.1, or 0.01 with the preconditioner, and
+        min(150, max(30, n // 100))). A looser forcing term changes the
+        Newton path, never the acceptance test (max|g| <= tolerance on the
+        same residual). A krylov value that no JFNK stage used prints a note
+        once per input file (not on the cold first solve of
+        `method : jfnk-warm`, which runs the pseudohessian by design).
+
+        `engine` is accepted but ignored: PySFBox runs on pure NumPy (the
+        runner notes a non-NumPy engine)."""
         n = self.n_var()
         x0 = None if (x0 is None or x0.size != n) else x0
+        if method not in self.NEWTON_METHODS:
+            # the runner normalises the .in names; a direct call with a
+            # typo would otherwise run a different stage without a word
+            raise ValueError(
+                f"System.solve: unknown method {method!r}; the names are "
+                + ", ".join(repr(k) for k in self.NEWTON_METHODS[1:]))
         # method:hessian = Namics' full-Hessian mode (recomputed every
         # iteration; solve_scf.cpp:195), using the finite-difference
         # numhessian -- expensive beyond a few hundred variables.
         full_h = (method == "hessian")
-        ph_primary = (method in (None, "pseudohessian", "hessian")
+        # JFNK as the primary: always under `method : jfnk`, on warm
+        # continuation solves only under `jfnk-warm`. NOTE: an automatic
+        # cold-start JFNK path was tried in the development tree and
+        # reverted -- a cold first solve of a MULTI-solution problem can
+        # land JFNK on a different valid fixed point than the
+        # pseudohessian/Namics, and there is no cheap a-priori test for
+        # multi-solution. Once a ladder switches to JFNK it should STAY on
+        # it: handing a JFNK-converged state back to the pseudohessian cost
+        # 27k iterations (vs 11k along the all-pseudohessian path) on a
+        # stiff charged ladder.
+        explicit_jfnk = (method == "jfnk"
+                         or (method == "jfnk-warm" and warm_start))
+        ph_primary = (method in (None, "pseudohessian", "hessian", "jfnk",
+                                 "jfnk-warm")
                       and n <= self.NEWTON_MAX_VARS)
         it = 0
         x, err, ok = np.zeros(n), np.inf, False
-        if ph_primary:
+        # sized (seg_size != b) systems: see the docstring; they get the
+        # dense-Newton rescue stage (0a) below
+        sized = any(s.size != 1.0 for s in self.segments.values())
+        # True once the dense Newton has run in this solve: the sized
+        # rescue (0a) is then not repeated, and the sized error advice does
+        # not send the user to `method : newton`
+        dense_ran = False
+        if method == "newton" and n > _DENSE_NEWTON_MAX_VARS:
+            # no dense stage above the FD-Jacobian cap: the default cascade
+            ph_primary = n <= self.NEWTON_MAX_VARS
+            if "dense_newton_skipped" not in _WARN_NOTES:
+                _WARN_NOTES.add("dense_newton_skipped")
+                progress.clear()
+                print(f"  note: method : newton skipped: {n} variables "
+                      f"exceed the dense Newton's FD-Jacobian cap "
+                      f"{_DENSE_NEWTON_MAX_VARS}; using the default solver "
+                      f"cascade. Note printed once per input file")
+        elif method == "newton":
+            # opt-in dense FD-Jacobian Levenberg-Marquardt Newton. A root
+            # finder; a stall (or a propagator death) falls through to the
+            # cascade below.
+            dense_ran = True
+            try:
+                x, it, err, ok = self._solve_dense_newton(
+                    x0, tolerance, iterationlimit, deltamax, verbose)
+            except (FloatingPointError, np.linalg.LinAlgError):
+                pass                          # fall through to the cascade
+            ph_primary = n <= self.NEWTON_MAX_VARS
+            if not ok and verbose:
+                print(f"    dense Newton stalled at max|g| = {err:.2e}; "
+                      f"standard cascade fallback")
+        # GMRES restart length, scaled with n (an ill-conditioned 11k-var
+        # composition jolt wasted ~400 matvecs per Newton step across
+        # restart cycles at restart 30: 147 s, vs 23 s at restart 100).
+        # Well-conditioned solves exit GMRES long before the restart cap,
+        # so a longer restart only costs memory.
+        kry_restart = min(150, max(30, n // 100))
+        if krylov_restart is not None:
+            kry_restart = int(krylov_restart)
+        # JFNK Newton-step budget: `newton : jfnk_maxit` when given, else
+        # iterationlimit // 20 (at least 60). A hard default cap is not
+        # used: on stiff nucleation starts the JFNK stage is the stage that
+        # converges the problem and may need a few hundred Newton steps.
+        jmaxit = (int(jfnk_maxit) if jfnk_maxit
+                  else max(60, int(iterationlimit) // 20))
+        # optional physics preconditioner for the JFNK Krylov solves
+        jfnk_pc, jfnk_ktol = None, 0.1
+        if jfnk_precond == "local":
+            # a preconditioned Krylov solve is cheap (~18 matvecs per Newton
+            # step on a sized brush vs 45-550 bare), so a 10x tighter
+            # forcing term pays: better Newton directions, fewer damped steps
+            jfnk_pc, jfnk_ktol = self._local_precond, 0.01
+        elif jfnk_precond not in (None, "none", "off", "false"):
+            raise ValueError(f"newton : jfnk_precond : {jfnk_precond} -- "
+                             "use 'local' (or leave it out)")
+        if krylov_tol is not None:
+            # an explicit forcing term wins over both defaults
+            jfnk_ktol = float(krylov_tol)
+        if explicit_jfnk and not ok:
+            # opt-in matrix-free Newton-Krylov primary. A stall or a
+            # propagator death falls through to the pseudohessian + Anderson
+            # cascade below, so it is never worse than the default.
+            from . import newtonkrylov
+            try:
+                xk, itk, errk, okk = newtonkrylov.solve_jfnk(
+                    self.residual, x0 if x0 is not None else np.zeros(n),
+                    tolerance, maxit=jmaxit, restart=kry_restart,
+                    verbose=verbose, precond=jfnk_pc, krylov_tol=jfnk_ktol)
+                it += itk
+                if okk or errk < err:
+                    x, err, ok = xk, errk, okk
+            except FloatingPointError:
+                pass                          # fall through to the pseudohessian
+            if not ok and sized and jfnk_pc is None:
+                _sized_solver_hint(err, explicit_jfnk)
+        elif (krylov_tol is not None or krylov_restart is not None) \
+                and not (method == "jfnk-warm" and not warm_start):
+            # a cold jfnk-warm solve runs the pseudohessian by design; the
+            # krylov options are for the warm steps that follow (no note)
+            if "krylov_unused" not in _WARN_NOTES:
+                _WARN_NOTES.add("krylov_unused")
+                print("  note: newton : krylov_tol / krylov_restart was NOT "
+                      "used: no JFNK stage ran in this solve; the result is "
+                      "the one without it. The options apply only to "
+                      "method : jfnk and to the warm steps of "
+                      "method : jfnk-warm")
+        if ph_primary and not ok:
             # (0) pseudohessian primary, Namics budget semantics. A wild first
             # step can kill the propagator (full underflow raises
             # FloatingPointError in compute_phi); treat that as a failed stage
@@ -2772,18 +3016,42 @@ class System:
                     x, err, ok = xp, errp, okp
             except FloatingPointError:
                 pass
+        if (not ok and sized and not dense_ran
+                and n <= _DENSE_NEWTON_MAX_VARS):
+            # (0a) sized-system rescue: dense FD-Jacobian Newton from the
+            # ORIGINAL guess (the same lesson as stage (2) below: a stalled
+            # stage drifts out of the basin), with the stall iterate as an
+            # alternative start that is taken only when it is much better.
+            if verbose:
+                print(f"    pseudohessian stalled at max|g| = {err:.2e} on "
+                      f"a sized (seg_size) system; dense Newton rescue")
+            dense_ran = True
+            try:
+                xd, itd, errd, okd = self._solve_dense_newton(
+                    x0, tolerance, iterationlimit, deltamax, verbose,
+                    x_alt=x if np.isfinite(err) else None)
+                it += itd
+                if okd or errd < err:
+                    x, err, ok = xd, errd, okd
+            except (FloatingPointError, np.linalg.LinAlgError):
+                pass                          # keep the best iterate so far
         if not ok:
             # (1) Anderson(+warmup on cold starts): the fallback -- and the
-            # primary for large n_var or non-default methods.
+            # primary for large n_var or `method : anderson`.
             if ph_primary and verbose:
                 print(f"    pseudohessian stalled at max|g| = {err:.2e}; "
                       f"Anderson fallback")
-            xa, ita, erra, oka = self._solve_anderson(
-                x0, tolerance, iterationlimit, deltamax, m_anderson, warmup,
-                verbose)
-            it += ita
-            if oka or erra < err:
-                x, err, ok = xa, erra, oka
+            # a propagator death (FloatingPointError) falls through to the
+            # stages below like everywhere else in the cascade
+            try:
+                xa, ita, erra, oka = self._solve_anderson(
+                    x0, tolerance, iterationlimit, deltamax, m_anderson,
+                    warmup, verbose)
+                it += ita
+                if oka or erra < err:
+                    x, err, ok = xa, erra, oka
+            except FloatingPointError:
+                pass                          # keep the best iterate so far
         if not ok and n <= self.NEWTON_MAX_VARS:
             # (2) extended-budget pseudohessian from the ORIGINAL guess (the
             # warm-start solution, or cold) -- it is a better basin than the
@@ -2840,9 +3108,15 @@ class System:
             self._check_bulk_signs()
             self._audit_solution(g)
         if not ok:
+            advice = "try a smaller deltamax"
+            if sized and jfnk_pc is None:
+                advice += ("; on this sized (seg_size) system first try "
+                           + _sized_solver_fix(
+                               explicit_jfnk, offer_newton=not dense_ran
+                               and n <= _DENSE_NEWTON_MAX_VARS))
             raise RuntimeError(
                 f"no convergence in {it} iterations (max|g| = {err:.2e}); "
-                f"try a smaller deltamax")
+                f"{advice}")
         return x, it, err
 
     def _check_bulk_signs(self):
@@ -3279,6 +3553,29 @@ class System:
                 x = x - delta * gc
         progress.clear()
         return x_best, it, best_err, False
+
+    def _solve_dense_newton(self, x0, tolerance, iterationlimit, deltamax,
+                            verbose, x_alt=None):
+        """Dense finite-difference-Jacobian Levenberg-Marquardt Newton
+        (densenewton.py): `method : newton` and the sized-system rescue.
+        Newton steps cost n_var + 1 residual evaluations each, warmup steps
+        one: separate budgets (DENSE_NEWTON_MAXIT Newton steps after up to
+        max(3000, iterationlimit) damped-Picard warmup steps). Above the
+        FD-Jacobian cap (densenewton.DENSE_MAX_VARS) nothing runs. Returns
+        (x, iterations, max|g|, converged)."""
+        from . import densenewton
+        n = self.n_var()
+        if n > _DENSE_NEWTON_MAX_VARS:
+            if verbose:
+                print(f"    dense Newton skipped: {n} variables exceed the "
+                      f"FD-Jacobian cap {_DENSE_NEWTON_MAX_VARS} (use "
+                      f"method : jfnk)")
+            return (np.zeros(n) if x0 is None else np.array(x0, float),
+                    0, np.inf, False)
+        return densenewton.solve_dense_newton(
+            self.residual, np.zeros(n) if x0 is None else x0, tolerance,
+            maxit=DENSE_NEWTON_MAXIT, deltamax=deltamax, verbose=verbose,
+            warm_maxit=max(3000, int(iterationlimit)), x_alt=x_alt)
 
     def _newton_polish(self, x, tolerance, maxit=30, verbose=False):
         """Last cascade stage: plain Newton steps from a NEAR-converged

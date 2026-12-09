@@ -1,0 +1,61 @@
+// jfnk_krylov_opts.in -- regression for `newton : ... : krylov_tol` and
+// `krylov_restart` (9 Dec 2026): the GMRES forcing term and restart length
+// of the JFNK stages, opt-in (defaults 0.1 and min(150, max(30, n/100))).
+// A grafted brush (the jfnk_warm_ladder.in system): start 1 is COLD (the
+// pseudohessian, the keywords unused there), then a warm theta ladder
+// 3 -> 4.5 -> 6 under jfnk-warm with krylov_tol 0.5 / krylov_restart 20.
+// The committed reference was generated from the DEFAULT cascade (no
+// method / krylov lines), so the test guards that a looser forcing term
+// changes the Newton path only, not the state.
+//
+// Motivation: on a large FJC-5 charged spherical warm ladder (~10k
+// unknowns) krylov_tol 0.5 halved the Newton path cost (2.3x wall); on cold N-D grids and benign warm ramps it was
+// slower, hence opt-in.
+
+lat : mylat : n_layers : 80
+lat : mylat : lattice_type : simple_cubic
+lat : mylat : geometry : planar
+lat : mylat : gradients : 1
+lat : mylat : lowerbound : surface
+lat : mylat : upperbound : mirror
+
+mon : SURF : freedom : frozen
+mon : SURF : frozen_range : lowerbound
+
+mon : W : freedom : free
+mon : A : freedom : free
+mon : X : freedom : pinned
+mon : X : pinned_range : firstlayer
+
+mon : A : chi_W : 0.4
+
+mol : pol : composition : (X)1(A)49
+mol : pol : freedom : restricted
+mol : pol : theta : 3
+
+mol : water : freedom : solvent
+mol : water : composition : (W)1
+
+output : kal : append : false
+kal : mon : * : theta
+kal : mol : pol : mu
+kal : sys : NN : grand_potential
+
+output : pro : append : false
+pro : mon : A : phi
+pro : mol : pol : phi
+
+newton : isaac : method : jfnk-warm
+newton : isaac : krylov_tol : 0.5
+newton : isaac : krylov_restart : 20
+newton : isaac : tolerance : 1e-7
+newton : isaac : iterationlimit : 1000
+
+start
+
+var : mol-pol : scan : theta
+var : mol-pol : step : 1.5
+var : mol-pol : end_value : 6
+var : mol-pol : extrapolate : false
+
+start
