@@ -224,8 +224,10 @@ smaller cell or more salt helps.
 
 - Keys and parameters PySFBox does not consume are simply ignored (the parser
   stores every line; only the ones it understands are read). An **unknown
-  `newton` `method` or `engine`** prints a `note:` and falls back to the default
-  solver / NumPy residual.
+  `newton` `method`** prints a `note:` and falls back to the default
+  solver. An `engine` other than `numpy` raises instead
+  (`engine` is not a Namics keyword, and a requested engine never falls back
+  silently): this release has only the `numpy` engine.
 - An **unknown output property** is written as `NiN` in the `.kal` (and skipped
   in the `.pro`), with a `warning:` on the console — like Namics. A known
   property that has no value for this state is also `NiN`, but with a
@@ -1177,9 +1179,13 @@ newton : NN : deltamax : 0.1
 | `method` | see table | `pseudohessian` | primary solver (see below) |
 | `engine` | see table | `numpy` | residual/kernel backend |
 
-Unknown `method` or `engine` values do **not** raise: a note is printed and
-PySFBox falls back to the default cascade / NumPy residual. This keeps
-Namics inputs that name a solver PySFBox does not implement runnable.
+Unknown `method` values do **not** raise: a note is printed and
+PySFBox falls back to the default cascade. This keeps
+Namics inputs that name a solver PySFBox does not implement runnable. An
+`engine` value other than `numpy` (`np`) raises `NotImplementedError` before
+the first calculation: `engine` is a PySFBox key, not a Namics one, this
+release has only the `numpy` engine, and a requested engine never falls back
+silently.
 
 #### `method`
 

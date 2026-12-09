@@ -1166,6 +1166,18 @@ except NotImplementedError as e:
     check("a two-layer electrode (1;2) is refused as a multi-layer block",
           "multi-layer" in str(e), str(e))
 
+print("[EJ] an engine other than numpy raises instead of falling back")
+for _e in ("cuda", "fast", "Fast"):
+    try:
+        newton_opts(f"newton : n : engine : {_e}\n")
+        check(f"engine : {_e} raises", False, "accepted")
+    except NotImplementedError as e:
+        check(f"engine : {_e} raises, naming the value and the fix",
+              _e in str(e) and "only the numpy engine" in str(e), str(e))
+for _e in ("numpy", "np", "NumPy"):
+    _o, _, _txt = newton_opts(f"newton : n : engine : {_e}\n")
+    check(f"engine : {_e} stays silent", "note" not in _txt, _txt)
+
 print(f"all done ({failures} failure(s))")
 
 
