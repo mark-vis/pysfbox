@@ -152,7 +152,8 @@ _X_HELP = (
     "\n"
     "F is the Helmholtz energy (sys : free_energy); '-molname' subtracts "
     "n*mu of that molecule; '(statename_i,statename_j,n)' subtracts "
-    "n * theta_i * mu_j, with theta_i the amount of state i (sum over sites) "
+    "n * theta_i * mu_j, with theta_i the number of units in state i (sum "
+    "over sites; the amount divided by seg_size on a sized segment) "
     "and mu_j the chemical potential of state j, which must belong to a "
     "monomeric molecule (mol : X : mu-statename_j). Add as many entries as "
     "you wish. Example: X : F-water-Na-Cl is canonical in every molecule "
@@ -591,6 +592,17 @@ class System:
                 self.it_species.extend(_Species(s, st) for st in s.states)
             else:
                 self.it_species.append(_Species(s))
+        # ITERATION VARIABLE CONVENTION: the solver iterates the
+        # PER-MOLECULE field x = v * w, where w is the per-site field
+        # (potential per unit volume) and v the segment's volume
+        # (seg.size, held per row in _it_q). The residual rows are scaled
+        # by v as well, so every row and column of the Jacobian is O(1)
+        # whatever the sizes: a small solvent has a large per-site chi
+        # (chi' / v), and the per-site convention mixed rows of O(1) and
+        # O(50) with columns of O(v). The fixed point is unchanged; v = 1
+        # everywhere is bit-identical (x / 1.0).
+        self._it_q = np.array([sp.seg.size for sp in self.it_species],
+                              dtype=float)
         # interaction partners for the chi terms: stateless segment types
         # (INCLUDING frozen walls) plus every state -- multistate mons never
         # appear as mon-level partners (Namics system.cpp:2146 ns<2 gates)
@@ -838,7 +850,8 @@ class System:
                     "1, or the keyword 'critical_ratio')")
             if ratio == "critical_ratio":
                 # the FH critical composition of an A/B pair: phi_A/phi_B =
-                # sqrt(N_B/N_A) (f''' = 0). Namics (system.cpp:899-901) uses
+                # sqrt(Q_B/Q_A) (f''' = 0; Q the molecular volume, = N for
+                # unsized chains). Namics (system.cpp:899-901) uses
                 # sqrt(N_A/N_B) -- the inverse; deliberate deviation (review
                 # 6 Oct 2026, #74). Do NOT revert in a Namics re-sync:
                 # tests/delta_critical_ratio.in guards it (the inverse flips
@@ -852,7 +865,7 @@ class System:
                             "critical point needs the Mw/Mz moments, not "
                             "one length) is not supported; declare the "
                             "ratio as a number")
-                self.phi_ratio = float(np.sqrt(molB.N / molA.N))
+                self.phi_ratio = float(np.sqrt(molB.Q / molA.Q))
             else:
                 self.phi_ratio = float(ratio)
                 if self.phi_ratio <= 0:
@@ -1008,8 +1021,10 @@ class System:
                                 or getattr(m, "poly", False)
                                 for m in hosts):
                 continue
-            amount = sum(m.theta * sum(q is seg for q in m.seq) / m.N
-                         for m in hosts)
+            # the volume share of this (unsized) segment type: theta x
+            # count x v / Q (= count / N when no segment is sized)
+            amount = sum(m.theta * sum(q is seg for q in m.seq) * seg.size
+                         / m.Q for m in hosts)
             room = float(self.lat.weighted_sum(self.gmask[seg.name]))
             if amount > room * (1.0 + 1e-9):
                 names = ", ".join(m.name for m in hosts)
@@ -1227,8 +1242,13 @@ class System:
                 if S:
                     self.phibulk_seg[m._term_mon] += m.phibulk / m.N
                 continue
+            # VOLUME fractions: a chain's bulk phi splits as cnt*v/Q per
+            # segment type -- a count split cnt/N would move a mixed-size
+            # chain's uniform state off phi_b (dev review 6 Oct 2026,
+            # finding 1); identical to cnt/N when every v is 1
             for mon, cnt in m.blocks:
-                self.phibulk_seg[mon] += m.phibulk * (cnt / m.N)
+                self.phibulk_seg[mon] += m.phibulk * (
+                    cnt * self.segments[mon].size / m.Q)
 
     def compute_phis(self, u, psi=None, EE=None):
         """u: (n_it_species, M). Computes all molecule and segment densities.
@@ -1250,11 +1270,15 @@ class System:
                 # clip: transiently wild potentials must not overflow exp;
                 # the converged fields are far inside this range. U_CLIP is
                 # shared with the composition-law cap in model.compute_phi.
-                u_tot = u[i]
+                # Sized segments: the packing field and the Born/dielectric
+                # self-energy scale with the particle VOLUME v = s.size;
+                # the Coulomb energy is per CHARGE and does not. v = 1
+                # leaves this bit-identical.
+                u_tot = s.size * u[i]
                 if psi is not None:
                     if s.valence != 0.0:
                         u_tot = u_tot + s.valence * psi
-                    u_tot = u_tot - s.epsilon * EE
+                    u_tot = u_tot - s.size * s.epsilon * EE
                 G1[s.name] = np.exp(-np.clip(u_tot, -U_CLIP, U_CLIP)) \
                     * self.gmask[s.name]
                 i += 1
@@ -1262,11 +1286,12 @@ class System:
             W = np.zeros(self.lat.M)
             weights = []
             for st in s.states:
-                u_tot = u[i]
+                u_tot = s.size * u[i]
                 if psi is not None:
                     if st.valence != 0.0:
                         u_tot = u_tot + st.valence * psi
-                    u_tot = u_tot - s.epsilon * EE   # eps is mon-level
+                    # eps is mon-level; Born scales with the volume v
+                    u_tot = u_tot - s.size * s.epsilon * EE
                 w = st.alphabulk * np.exp(-np.clip(u_tot, -U_CLIP, U_CLIP))
                 weights.append(w)
                 W += w
@@ -1284,13 +1309,16 @@ class System:
         if self.constraintfields:
             b = np.clip(self.beta, -U_CLIP, U_CLIP)
             molA, molB = self.delta_molecules
-            _dfac = {molA.name: np.exp(-b), molB.name: np.exp(b)}
+            _dsign = {molA.name: -1.0, molB.name: 1.0}
 
             def G1_for(m):
-                f = _dfac.get(m.name)
-                if f is None:
+                sgn = _dsign.get(m.name)
+                if sgn is None:
                     return G1
-                return {k: v * f for k, v in G1.items()}
+                # beta enforces a VOLUME-fraction constraint, so a sized
+                # segment feels sgn * v * beta; v = 1 is exp(-+beta)
+                return {k: v * np.exp(sgn * self.segments[k].size * b)
+                        for k, v in G1.items()}
         else:
             def G1_for(m):
                 return G1
@@ -1342,7 +1370,7 @@ class System:
 
     def residual(self, x):
         lat = self.lat
-        u = self.unpack(x)
+        u = self.unpack(x) / self._it_q[:, None]     # per-site field w
         S = len(self.it_species)
         if self.constraintfields:
             # beta is the LAST M-block; store it pre-masked so off-mask
@@ -1402,6 +1430,7 @@ class System:
         with np.errstate(divide="ignore"):
             incompr = np.where(phitot > 0, 1.0 / phitot - 1.0, 0.0)
         g += incompr
+        g *= self._it_q[:, None]            # per-molecule residual rows
         g *= self.ksam
         self.phitot = phitot
         parts = [g.ravel()]
@@ -1472,9 +1501,11 @@ class System:
                 # per-state epsilon exists in Namics either).
                 for st in seg.states:
                     if st.valence != 0.0:
-                        q += st.valence * st.phi
+                        q += st.valence * st.phi / seg.size
             elif seg.valence != 0.0:
-                q += seg.valence * seg.phi
+                # valence is per PARTICLE; the source is charge per
+                # VOLUME: valence x (number density) = valence * phi / v
+                q += seg.valence * seg.phi / seg.size
             eps += seg.epsilon * phib
             phitot_b += phib
         pt_safe = np.where(phitot > 0, phitot, 1.0)
@@ -1861,12 +1892,13 @@ class System:
         validated column-by-column)."""
         lat = self.lat
         F = np.zeros(lat.M)
-        # translational entropy: sum_mol phi_mol * log(N n / GN) / N
+        # translational entropy: sum_mol phi_mol * log(Q n / GN) / Q
+        # (Q the molecular volume, = N for unsized segments)
         for m in self.molecules.values():
-            theta = lat.weighted_sum(m.phi)            # = N * n
+            theta = lat.weighted_sum(m.phi)            # = Q * n
             if theta <= 0:
                 continue
-            constant = (np.log(theta) - m.lnGN) / m.N  # log(N n / GN)/N
+            constant = (np.log(theta) - m.lnGN) / m.Q  # log(theta/GN)/Q
             F += m.phi * constant
         # field term: -sum_{free species} phi_i * u_i. For multistate mons
         # this is -sum_s phi_s u_s, which carries the state-mixing entropy
@@ -1914,9 +1946,11 @@ class System:
             # KSAM mask below removes the electrode/surface sites). This was
             # missing from the fixed-charge port (GP was oracle-exact, F was
             # off by the field terms; found in the weak-charge validation).
+            # (a sized segment: the Coulomb part counts particles,
+            # phi/v; the Born part is per volume, like the packing field)
             for sp in self.it_species:
                 if sp.valence != 0.0:
-                    F -= sp.phi * sp.valence * self.psi
+                    F -= sp.phi * sp.valence / sp.seg.size * self.psi
                 F += sp.phi * sp.seg.epsilon * self.EE
         # chi term: sum_{j free} sum_k chi'_jk phi_j <phi_k>,
         # chi halved unless k is frozen (double-counting convention);
@@ -1989,7 +2023,7 @@ class System:
         mu = 0). A present molecule whose ln GN is not finite (a died or
         unpropagated propagator) has no number: returns None, which the
         kal lookup prints as NiN after a note (review 27 Oct 2026, #66)."""
-        N = mol.N
+        Q = mol.Q
         theta = mol.get_theta()
         if theta <= 0:
             return -np.inf
@@ -2005,7 +2039,7 @@ class System:
         mu = np.log(theta) - mol.lnGN + 1.0
         # bulk chain number density, per length for a floating restricted
         # polydisperse molecule (lockstep with grand_potential_density)
-        mu -= N * sum(m.bulk_chain_density()
+        mu -= Q * sum(m.bulk_chain_density()
                       for m in self.molecules.values())
         frac, cov = self._mol_fractions(mol)
         # species-level double sum: a state contributes its bulk-fraction
@@ -2032,12 +2066,13 @@ class System:
                         chi_sum += (0.5 * chi * sj.alphabulk * sk.alphabulk
                                     * cov.get((sj.seg.name, sk.seg.name),
                                               0.0))
-        mu -= N * chi_sum
+        mu -= Q * chi_sum
         return mu
 
     def _mol_fractions(self, mol):
-        """Fraction f_j of each segment type in molecule `mol` (cnt/N from
-        the declared blocks) and, for a POLYDISPERSE molecule, the realized
+        """VOLUME fraction f_j of each segment type in molecule `mol`
+        (cnt*v/Q from the declared blocks; cnt/N when no segment is sized)
+        and, for a POLYDISPERSE molecule, the realized
         composition plus the pair-moment excess cov
         (Molecule.poly_composition); cov is None otherwise, so the
         monodisperse path is untouched."""
@@ -2045,7 +2080,8 @@ class System:
             return mol.poly_composition()
         frac = {}
         for mon, cnt in mol.blocks:
-            frac[mon] = frac.get(mon, 0.0) + cnt / mol.N
+            frac[mon] = frac.get(mon, 0.0) \
+                + cnt * self.segments[mon].size / mol.Q
         return frac, None
 
     # ---- free polydisperse placeholder gate (review 6 Oct 2026) ----------
@@ -2130,9 +2166,12 @@ class System:
                 return None, None
             X -= n * mu
         for si, sj, host, n in self.X_states:
-            st = next(st for sg in self.segments.values()
-                      for st in sg.states if st.name == si)
-            count = n * self.lat.weighted_sum(st.phi)
+            # mu-<s_j> is per molecule of its monomeric host, so it pairs
+            # with the NUMBER of s_i units, theta_si / v_i (v_i the volume
+            # of the segment carrying s_i; = theta_si for unit segments)
+            sg, st = next((sg, st) for sg in self.segments.values()
+                          for st in sg.states if st.name == si)
+            count = n * self.lat.weighted_sum(st.phi) / sg.size
             if count == 0:
                 # no s_i units: the term is 0 whatever mu-<s_j> is (an
                 # absent host gives -inf; 0 * -inf = nan, review #66)
@@ -2397,7 +2436,7 @@ class System:
                      "Mu": lambda: self.chemical_potential(m),
                      "MU": lambda: self.chemical_potential(m),
                      "mu": lambda: self.chemical_potential(m),
-                     "n": lambda: theta / m.N,
+                     "n": lambda: theta / m.Q,
                      "N": lambda: m.N, "GN": _gn,
                      "chainlength": lambda: m.N,
                      # extremes over the FREE sites: a frozen interior
@@ -2504,18 +2543,20 @@ class System:
 
     def _full_potential(self, i):
         """The potential iteration species i actually feels, in kT: the
-        exponent of its Boltzmann weight in compute_phis, u + valence*psi
-        - eps*EE. This is what Namics' Seg->u holds after PutU and what
-        `pro mon : X : u` / `u-<state>` print; the bare iteration variable
-        u omits the electrostatic and Born parts (review finding 50,
+        exponent of its Boltzmann weight in compute_phis,
+        v*w + valence*psi - v*eps*EE (w the per-site field, v the segment
+        volume seg_size^3). This is what Namics' Seg->u holds after PutU
+        and what `pro mon : X : u` / `u-<state>` print; the bare per-site
+        field omits the electrostatic and Born parts (review finding 50,
         7 Oct 2026: counter-ions at a charged wall printed a repulsive u
-        where they accumulate). Uncharged species: unchanged."""
+        where they accumulate). Uncharged unit-size species: unchanged."""
         sp = self.it_species[i]
-        u_tot = self._last_u[i]
+        s = sp.seg
+        u_tot = s.size * self._last_u[i]
         if self.charged:
             if sp.valence != 0.0:
                 u_tot = u_tot + sp.valence * self.psi
-            u_tot = u_tot - sp.seg.epsilon * self.EE
+            u_tot = u_tot - s.size * s.epsilon * self.EE
         return u_tot
 
     def get_profile(self, key, name, prop):
@@ -2680,7 +2721,7 @@ class System:
         # pad with zeros for the trailing psi block (charged systems), else
         # solve() silently rejects the guess by size (latent bug, fixed
         # 21 Jul 2026 in lockstep with the dev tree)
-        x0 = U.ravel()
+        x0 = (U * self._it_q[:, None]).ravel()      # x = v * w
         return np.concatenate([x0, np.zeros(self.n_var() - x0.size)])
 
     # ---- solver --------------------------------------------------------------
@@ -2793,7 +2834,7 @@ class System:
         # sync all observables (phi, alpha, GN, ...) to the returned x
         g = self.residual(x)
         self.iterations, self.residual_norm = it, err
-        self._last_u = self.unpack(x)
+        self._last_u = self.unpack(x) / self._it_q[:, None]   # per-site w
         progress.clear()
         if ok:
             self._check_bulk_signs()
@@ -2929,7 +2970,9 @@ class System:
             for s in m.seq:
                 counts[s.name] = counts.get(s.name, 0) + 1
             for mon, cnt in counts.items():
-                want = m.theta * cnt / m.N
+                # the type's VOLUME share (count x v / Q; count / N when
+                # no segment is sized)
+                want = m.theta * cnt * self.segments[mon].size / m.Q
                 prof = m.phi_per_seg.get(mon)
                 got = 0.0 if prof is None else float(lat.weighted_sum(prof))
                 if not abs(got - want) <= tol:
@@ -2966,7 +3009,7 @@ class System:
                 "Please report the input")
         if self.charged and self.neutralizer is not None:
             terms = [self.phibulk_seg.get(s.name, 0.0) * s.mean_valence()
-                     for s in self.it_segs]
+                     / s.size for s in self.it_segs]
             qb = float(sum(terms))
             scale = float(sum(abs(t) for t in terms))
             if not abs(qb) <= BULK_AUDIT_TOL * scale + 1e-15:
@@ -3077,7 +3120,10 @@ class System:
             pt = pt + s.phi
         pt, k = pt[free], self.ksam[free]
         with np.errstate(divide="ignore", invalid="ignore"):
-            dev = np.where(pt > 0, k * np.abs(1.0 / pt - 1.0), np.inf)
+            # (the species rows carry the segment volume v, so the bound
+            # holds for the smallest v)
+            dev = np.where(pt > 0, k * float(self._it_q.min())
+                           * np.abs(1.0 / pt - 1.0), np.inf)
         bound = 2.0 * float(np.max(np.abs(g_sp))) + 1e-12
         if np.all(dev <= bound):         # (a NaN density fails here too)
             return
@@ -3088,7 +3134,7 @@ class System:
             f"the molecule densities (+ frozen) sum to {pt[j]:.12g} at free "
             f"site {site} (flat index), not 1; the converged residual "
             f"(max|g| = {float(np.max(np.abs(g_sp))):.2e}) allows at most "
-            f"|1/phi_T - 1| = {bound / k[j]:.2e} there. "
+            f"|1/phi_T - 1| = {bound / (k[j] * self._it_q.min()):.2e} there. "
             "The molecule-level densities (what the .pro and every "
             "thermodynamic sum read) disagree with the segment densities "
             "the residual iterated on. Please report the input")

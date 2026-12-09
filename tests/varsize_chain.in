@@ -1,0 +1,60 @@
+// MIXED-SIZE CHAIN regression (seg_size, synced from pysfbox-dev): an
+// A triblock with a SMALL middle block (D: linear size b/2, volume
+// v = 1/8 b^3) adsorbing at a wall; the second start raises theta.
+// Every bond uses the uniform-projection stencil at its own span
+// m = (s_a+s_b)/2*fjc: A-A bonds m = fjc (the planar-FJC weights), D-D
+// bonds m = fjc/2, A-D bonds m = 3fjc/4 -- fractional end-cell weights,
+// rows closing to 1 exactly. Molecules are counted by volume
+// (Q = 3 + 6/8 + 3 = 6.75 here); density accumulates x v per type.
+// Planar + hexagonal + every span in [1, fjc] required (raises otherwise,
+// naming the FJC_choices needed). Validated (tests/varsize_anchors.py,
+// section 8): bond-stencil identifications (m=fjc == planar-FJC, m=1 ==
+// hexagonal) exact; ideal mixed chain uniform, GN = V, mu == sized FH in
+// 0 iterations; an independent brute-force propagator (dense stencil
+// matrices) matches GN and the full phi profile; dF/dtheta == the
+// exchange potential; FJC 5 vs 9 refinement: theta_exc within 3e-3.
+// Reference byte-identical to pysfbox-dev.
+lat : NN : n_layers : 40
+lat : NN : geometry : planar
+lat : NN : lattice_type : hexagonal
+lat : NN : FJC_choices : 5
+lat : NN : lowerbound : surface
+
+mon : S : freedom : frozen
+mon : S : frozen_range : lowerbound
+mon : A : freedom : free
+mon : A : chi_S : -1.2
+mon : A : chi_W : 0.4
+mon : D : freedom : free
+mon : D : seg_size : 0.5
+mon : D : chi_W : 0.1
+mon : W : freedom : free
+
+mol : chain : composition : (A)3(D)6(A)3
+mol : chain : freedom : restricted
+mol : chain : theta : 2.0
+
+mol : W : composition : (W)1
+mol : W : freedom : solvent
+
+newton : n : tolerance : 1e-9
+
+output : kal : append : false
+kal : mol : chain : theta
+kal : mol : chain : theta_exc
+kal : mol : chain : phibulk
+kal : mol : chain : n
+kal : mol : chain : mu
+kal : mol : W : mu
+kal : sys : NN : free_energy
+kal : sys : NN : grand_potential
+
+output : pro : append : false
+pro : mol : chain : phi
+pro : mon : D : phi
+
+start
+
+mol : chain : theta : 3.5
+
+start

@@ -125,6 +125,22 @@ byte for byte. Details: REFERENCE.md, "The `.sfbz` container"; module
   are the exact length-mixture values (a free polydisperse molecule's own
   μ/n/GN and F print NiN with a note). Details: REFERENCE.md,
   "Polydispersity"; examples `tests/poly_*.in`.
+- **Variable segment size** (PySFBox extension): `mon : X : seg_size : l |
+  b | <real>` gives a segment the linear size s (`b` = 1, the default;
+  `l` = b/fjc; a number in units of b) and so the volume v = s³ — small
+  solvents, small ions, monomeric displacers. A particle couples to the
+  packing and Born fields in proportion to its volume, to the electrostatic
+  potential through its charge, and is counted by volume (n = θ/Q, Q the
+  summed segment volumes), with the exact sized Flory–Huggins F, μ and Ω.
+  Single-segment molecules on any geometry and lattice; mixed-size LINEAR
+  chains (per-bond stencils) on planar `hexagonal` 1-gradient lattices.
+  **χ is per b³ of contact**: a size-v particle with `chi_X : c`
+  contributes v·c per particle, so χ = ½ per solvent molecule is
+  `chi_X : 0.5/v`. Validated by the sized-FH closed forms, dF/dθ,
+  Legendre closure, the sized-FH binodal of a v = 8 / v = 1 monomer pair,
+  and an independent brute-force propagator (`tests/varsize_anchors.py`);
+  details: REFERENCE.md, "Variable segment size"; examples
+  `tests/varsize_*.in`.
 - **search / super-iteration**: `var : mol-X : search : theta` (or `n` /
   `phibulk`) paired with a target — `var : sys-NN : grand_potential : 0`,
   `... : free_energy : V`, or `var : mol-Y : mu / theta / n / phibulk : V` —
@@ -241,7 +257,8 @@ The **one-gradient** path (planar / cylindrical / spherical, including
 `FJC_choices` refinement) covers the full feature set above. The **two- and
 three-gradient** lattices — 2D flat, 2D cylindrical (r,z), 3D flat, as in
 Namics — currently cover neutral linear chains on `simple_cubic`; charged,
-branched and polydisperse systems there need `gradients : 1`. Curved fixed-potential
+branched and polydisperse systems, and chains of mixed segment sizes, there
+need `gradients : 1`. Curved fixed-potential
 electrodes, and fixed-potential electrodes at `FJC_choices > 3`, raise.
 For weak charges, unbalanced reactions and states on frozen monomers are
 rejected (the latter also in Namics).
@@ -256,7 +273,7 @@ roadmap for extensions:
 | `inputreader.py` | input parsing, alias, var | `input.cpp` |
 | `lattice.py` | 1-gradient geometry, ghost layers, site averages, moments | `lattice.cpp`, `LGrad1.cpp` |
 | `latticend.py` | 2- and 3-gradient finite-volume lattice | `LGrad2.cpp`, `LGrad3.cpp` |
-| `model.py` | segments, molecules (linear + branched trees), renormalised propagators, one-pass polydispersity | `segment.cpp`, `molecule.cpp`, `mol_linear.cpp`, `mol_branched.cpp`, `mol_comb.cpp`, `mol_dendrimer.cpp` |
+| `model.py` | segments (incl. `seg_size`), molecules (linear + branched trees), renormalised propagators (per-bond stencils of mixed-size chains), one-pass polydispersity | `segment.cpp`, `molecule.cpp`, `mol_linear.cpp`, `mol_branched.cpp`, `mol_comb.cpp`, `mol_dendrimer.cpp` |
 | `reactions.py` | internal states, reactions, bulk ionisation solve | `state.cpp`, `reaction.cpp` |
 | `system.py` | residual, masks, observables, solver cascade, initial guesses | `system.cpp`, `solve_scf.cpp` |
 | `sfnewton.py` | pseudohessian quasi-Newton (licensed translation) | `sfnewton.cpp` |

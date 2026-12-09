@@ -52,6 +52,38 @@ class Segment:
         # segments (mutually exclusive with valence, as in Namics)
         self.valence = float(last(params, "valence", 0.0))
         self.epsilon = float(last(params, "epsilon", 80.0))
+        # variable segment size: `mon : X : seg_size : l | b | <real>`.
+        # 'b' = the classic bond-sized segment (default), 'l' = the refined
+        # grit size b/fjc, a number = the LINEAR size in units of b. The
+        # segment is stored by its VOLUME v = s^3 (in b^3), which is what
+        # the theory needs (packing, counting, Poisson source); v = 1
+        # leaves every path bit-identical. Single-segment molecules carry
+        # any size; a chain of mixed sizes is checked in Molecule.
+        ss = last(params, "seg_size")
+        if ss is None:
+            self.size = 1.0
+        else:
+            ss = str(ss).strip().lower()
+            if ss == "b":
+                s_lin = 1.0
+            elif ss == "l":
+                s_lin = 1.0 / lat.fjc
+                if lat.fjc == 1:
+                    print(f"  note: mon {name}: seg_size 'l' equals 'b' at "
+                          "FJC_choices 3 (fjc = 1); no effect")
+            else:
+                s_lin = float(ss)
+                if not s_lin > 0:
+                    raise ValueError(
+                        f"mon {name}: seg_size must be positive "
+                        f"(got {s_lin})")
+            self.size = s_lin ** 3
+        if self.size != 1.0 and self.freedom == "frozen":
+            print(f"  warning: mon {name}: seg_size on a FROZEN segment "
+                  "is ignored (a wall has no translational "
+                  "thermodynamics; its chi coupling is volume-based "
+                  "already)")
+            self.size = 1.0
         psi0 = last(params, "e.psi0/kT")
         self.fixed_psi0 = psi0 is not None
         self.psi0 = float(psi0) if self.fixed_psi0 else 0.0
@@ -1194,11 +1226,32 @@ class Molecule:
                 "chains run on 1-gradient lattices); use gradients : 1")
         if self.poly:
             self._setup_poly()
-            if last(params, "theta") is None and self.n:
-                # `mol : X : n` counts MOLECULES: the amount is n times the
-                # REALIZED number-average length Nn (theta = n*N above used
-                # the declared segment count)
-                self.theta = self.n * self.N
+        # molecular VOLUME Q in b^3 units: every expression that counts
+        # molecules (n = theta/Q, mu, F, the ideal term of Omega) uses Q,
+        # never the segment count N. Q = N when no segment is sized (and
+        # the realized Nn for a polydisperse molecule).
+        self._bond_w = None
+        if len(self.seq) == 1:
+            self.Q = self.seq[0].size
+        else:
+            szd = sorted({s.name for s in self.seq if s.size != 1.0})
+            if szd and (self.tree is not None or self.poly):
+                raise NotImplementedError(
+                    f"mol {name}: seg_size != 'b' on mon(s) {szd} in a "
+                    "BRANCHED or POLYDISPERSE molecule is not supported "
+                    "(the per-bond stencils of mixed-size chains are wired "
+                    "for linear monodisperse chains only)")
+            if szd:
+                self._bond_w = self._mixed_bond_stencils(lat)
+            self.Q = (float(self.N) if not szd
+                      else float(sum(s.size for s in self.seq)))
+        if last(params, "theta") is None and self.n:
+            # `mol : X : n` counts MOLECULES: the amount is n*Q with the
+            # FINAL Q -- the summed segment volumes of a sized molecule,
+            # the realized Nn of a polydisperse one (theta = n*N above used
+            # the declared segment count; the same for every unsized
+            # monodisperse molecule)
+            self.theta = self.n * self.Q
         # chain stiffness: only Markov : 1 (fully flexible chains) is
         # supported, at both lat and mol level
         markov = int(float(last(params, "Markov", getattr(lat, "markov", 1))))
@@ -1216,6 +1269,57 @@ class Molecule:
             raise NotImplementedError(
                 f"mol {name}: ring molecules (mol : {name} : ring : true) "
                 "are not supported in PySFBox; use the C++ Namics")
+
+    def _mixed_bond_stencils(self, lat):
+        """Per-bond propagation stencils of a MIXED-SIZE linear chain.
+
+        A bond between segments of linear sizes s_a, s_b (tangent spheres)
+        has length (s_a + s_b)/2 in units of b, i.e. a span of
+        m = (s_a + s_b)/2 * fjc refined layers. An isotropic bond of that
+        length projects uniformly onto [-m, m] along z, so each step uses
+        the uniform-projection stencil at its own span
+        (Lattice1D.bond_weights). The planar refined-FJC weights are the
+        m = fjc member of this family and the hexagonal (1/4, 1/2, 1/4)
+        stencil is the m = 1 member, so every bond of the chain -- the
+        classic b-b bonds included -- is consistent only on a planar
+        hexagonal 1-gradient lattice. Every span must lie in [1, fjc]:
+        below 1 the lattice cannot resolve the bond (refine), above fjc
+        the stencil would read deeper than the fjc ghost layers.
+        Returns one stencil per bond (bond s joins positions s and s+1)."""
+        name = self.name
+        if getattr(lat, "gradients", 1) > 1:
+            raise NotImplementedError(
+                f"mol {name}: mixed-size chains need gradients : 1 (the "
+                "per-bond stencils exist on the 1-gradient planar lattice "
+                "only)")
+        if lat.geometry != "planar":
+            raise NotImplementedError(
+                f"mol {name}: mixed-size chains are planar-only (curved "
+                "per-bond stencils need the shell-overlap generalisation)")
+        if lat.lattice_type != "hexagonal":
+            raise NotImplementedError(
+                f"mol {name}: mixed-size chains need lattice_type : "
+                "hexagonal (the uniform bond-projection family; its "
+                "fjc = 1 member is the hexagonal stencil)")
+        spans = [(self.seq[s].size ** (1 / 3)
+                  + self.seq[s + 1].size ** (1 / 3)) / 2.0 * lat.fjc
+                 for s in range(self.N - 1)]
+        bad = [(s, m) for s, m in enumerate(spans)
+               if not (1.0 - 1e-9 <= m <= lat.fjc + 1e-9)]
+        if bad:
+            s0, m0 = bad[0]
+            need = int(np.ceil(1.0 / (m0 / lat.fjc))) if m0 < 1.0 else None
+            raise NotImplementedError(
+                f"mol {name}: bond {s0} has span {m0:.3f} grit layers, "
+                f"outside [1, fjc={lat.fjc}]. "
+                + (f"Refine the lattice (FJC_choices >= {2 * need + 1}) "
+                   "to resolve this bond."
+                   if need else
+                   "Chain segments larger than 'b' need a deeper ghost "
+                   "layer, which is not implemented."))
+        cache = {}
+        return [cache.setdefault(round(m, 12), lat.bond_weights(m))
+                for m in spans]
 
     def _setup_poly(self):
         """Set up a polydisperse grafted brush: distribute the backbone (the
@@ -1576,7 +1680,7 @@ class Molecule:
     def chain_density(self):
         """Chain number density profile sum_n phi_n(z)/n (chains per site),
         the profile side of the translational term of the grand-potential
-        density. Monodisperse: phi/N. Polydisperse: every length is its own
+        density. Monodisperse: phi/Q. Polydisperse: every length is its own
         species, so the sum runs per length -- phi/Nn is wrong wherever the
         local length distribution differs from the sample's (two-phase
         boxes fractionate; brushes stratify by length). Same one-pass with
@@ -1586,7 +1690,7 @@ class Molecule:
         dual_distributions); post-processing only, never on the residual
         path (found by a collaborator, 6 Oct 2026)."""
         if not getattr(self, "poly", False):
-            return self.phi / self.N
+            return self.phi / self.Q
         cached = getattr(self, "_nu_cache", None)
         if cached is not None and cached[0] is self._G1_poly:
             return cached[1]
@@ -1611,14 +1715,14 @@ class Molecule:
 
     def bulk_chain_density(self):
         """Bulk chain number density sum_n phib_n/n, the reference of
-        chain_density. Equals phibulk/N except for a FLOATING restricted
+        chain_density. Equals phibulk/Q except for a FLOATING restricted
         polydisperse molecule, whose implied bulk is fractionated (short
         chains enrich in the reservoir): there it is the per-length sum
         _poly_cb that the bulk segment split already uses."""
         if (getattr(self, "poly", False) and self.freedom == "restricted"
                 and self.phibulk > 0):
             return self._poly_cb
-        return self.phibulk / self.N
+        return self.phibulk / self.Q
 
     def poly_composition(self):
         """REALIZED composition of a polydisperse molecule (review 6 Oct
@@ -1678,8 +1782,16 @@ class Molecule:
             g = g / m
         out[first] = g
         L[first] = ln_applied
+        bw = self._bond_w
         for s in order:
-            g = lat.propagate(out[s + step], Gseq[s])
+            if bw is None:                # one lattice stencil for all bonds
+                g = lat.propagate(out[s + step], Gseq[s])
+            else:
+                # mixed-size chain: the step into position s crosses bond
+                # min(s, s + step); the stencils are symmetric, so the
+                # forward and backward sweeps use the same weights
+                g = lat.propagate(out[s + step], Gseq[s],
+                                  bond_w=bw[min(s, s + step)])
             m = g.max()
             if not np.isfinite(m) or m <= 0:
                 raise FloatingPointError(_propagator_death(self.name, s, m))
@@ -1725,14 +1837,18 @@ class Molecule:
         self.GN = np.exp(min(self.lnGN, 700.0))
         if self.freedom in ("free", "solvent", "neutralizer"):
             # neutralizer: like free, but its phibulk is set each iteration
-            # by System._update_bulk to keep the bulk electroneutral
-            lnC = np.log(self.phibulk / N) if self.phibulk > 0 else -np.inf
+            # by System._update_bulk to keep the bulk electroneutral.
+            # Molecules are COUNTED by volume Q (== N unless sized): C is
+            # the per-position NUMBER density constant; phi accumulates
+            # x v per segment type below.
+            lnC = (np.log(self.phibulk / self.Q) if self.phibulk > 0
+                   else -np.inf)
         elif self.freedom == "restricted":
             if not np.isfinite(self.lnGN):
                 raise FloatingPointError(f"mol {self.name}: GN <= 0")
             # theta 0 (an absent restricted molecule): lnC = -inf without
             # a log(0) RuntimeWarning; handled as zero density below
-            lnC = (np.log(self.theta / N) - self.lnGN
+            lnC = (np.log(self.theta / self.Q) - self.lnGN
                    if self.theta > 0 else -np.inf)
             # phibulk (the implied bulk density theta/GN, or 0 when grafted)
             # is owned and updated per iteration by System.compute_phis
@@ -1755,9 +1871,13 @@ class Molecule:
             self._type_runs, lnC + Lf + Lb, Gf, Gb, N,
             _u_clip_of(G1, [mon for mon, _ in self._type_runs]))
         with np.errstate(divide="ignore", invalid="ignore"):
+            v_of = {s.name: s.size for s in self.seq}
             for mon in per_seg:
                 g1 = G1[mon]
-                per_seg[mon] = np.where(g1 > 0, per_seg[mon] / g1, 0.0)
+                # number density -> volume fraction: x the segment volume
+                # v (x 1.0, exact, for an unsized segment)
+                per_seg[mon] = v_of[mon] * np.where(
+                    g1 > 0, per_seg[mon] / g1, 0.0)
         self.phi = sum(per_seg.values())
         self.phi_per_seg = per_seg
         return self.phi
@@ -1908,7 +2028,9 @@ class Molecule:
 
     def charge_per_seg(self):
         """Average charge per segment (Namics Molecule::Charge): the
-        molecule's total valence divided by its chain length. Segments with
+        molecule's total valence divided by its molecular volume Q (the
+        chain length N unless a segment is sized), i.e. the charge per b^3
+        -- every consumer multiplies it by a VOLUME fraction. Segments with
         internal states contribute their bulk-average valence
         sum_s alphabulk_s * v_s (Namics molecule.cpp:1898-1911).
         POLYDISPERSE molecules use the realized expected composition
@@ -1922,8 +2044,8 @@ class Molecule:
             v += (self.N - P - S) * segs[self.dist_mon].mean_valence()
             if S:
                 v += segs[self._term_mon].mean_valence()
-            return v / self.N
-        return sum(s.mean_valence() for s in self.seq) / self.N
+            return v / self.Q
+        return sum(s.mean_valence() for s in self.seq) / self.Q
 
     # observables (Namics names)
     def get_theta(self):

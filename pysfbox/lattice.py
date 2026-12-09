@@ -513,13 +513,53 @@ class Lattice1D:
                 out[-d:] += self.LAM[c][-d:] * f[:d]
         return out
 
-    def propagate(self, gs, G1, lower_value=0.0, upper_value=None):
+    def propagate(self, gs, G1, lower_value=0.0, upper_value=None,
+                  bond_w=None):
         """One chain-propagation step: G1 * <gs>. Propagators see solids as
         0 (default lower ghost 0 when lowerbound is a surface; mirror
-        otherwise handled by set_bounds default)."""
+        otherwise handled by set_bounds default). `bond_w` (planar
+        mixed-size chains): a per-BOND stencil from bond_weights() replaces
+        the lattice stencil for this step."""
         lv = lower_value if self.lowerbound == "surface" else None
         gb = self.set_bounds(gs, lower_value=lv, upper_value=upper_value)
-        return G1 * self.site_average(gb)
+        if bond_w is None:
+            return G1 * self.site_average(gb)
+        return G1 * self.bond_average(gb, bond_w)
+
+    def bond_weights(self, m):
+        """Uniform-projection stencil for a bond of span m grit layers
+        (m = (s_a+s_b)/2 * fjc for linear segment sizes s_a, s_b in b
+        units): an isotropic bond projects uniformly onto [-m, m], so grit
+        cell k gets overlap([k-1/2, k+1/2], [-m, m]) / (2m). Any real
+        m > 0; the weights sum to 1 exactly (fractional end cells).
+        m = fjc reproduces the planar refined-FJC weights; m = 1 the
+        hexagonal (1/4, 1/2, 1/4). PLANAR only (curved lattices would need
+        the shell-overlap generalisation)."""
+        if self.geometry != "planar":
+            raise NotImplementedError(
+                "bond_weights: per-bond stencils are planar-only")
+        K = int(np.floor(m + 0.5 - 1e-12))
+        k = np.arange(-K, K + 1, dtype=float)
+        w = (np.minimum(k + 0.5, m) - np.maximum(k - 0.5, -m)) / (2.0 * m)
+        w = np.clip(w, 0.0, None)
+        return w / w.sum()          # exact closure against fp rounding
+
+    def bond_average(self, f_with_bounds, w):
+        """<f> under a position-independent bond stencil w (odd length,
+        offsets -K..K), interior rows only -- the bond-stencil sibling of
+        site_average. K must not exceed the fjc ghost depth (guaranteed by
+        the span window m <= fjc that Molecule checks)."""
+        out = np.zeros(self.M)
+        K = (len(w) - 1) // 2
+        iv = self.iv
+        acc = w[K] * f_with_bounds[iv]
+        for d in range(1, K + 1):
+            acc = acc + w[K + d] * f_with_bounds[self.fjc + d:
+                                                 self.M - self.fjc + d]
+            acc = acc + w[K - d] * f_with_bounds[self.fjc - d:
+                                                 self.M - self.fjc - d]
+        out[iv] = acc
+        return out
 
     # -- stacked variants (same semantics, applied to every row of a (K, M)
     #    array at once; used by the one-pass polydisperse machinery) ---------

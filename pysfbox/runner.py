@@ -330,21 +330,23 @@ def _chi_partner_params(settings, key, name, prop):
     return out
 
 
-def _mol_length(settings, name):
-    """Segment count N of molecule `name` -- the factor Molecule uses to
-    link n and theta (theta = n*N, model.py). Read off a throw-away System
-    built from a copy of the settings, so it is exactly the Molecule's own
-    value (also for branched compositions). None when the molecule cannot
-    be built here."""
+def _mol_volume(settings, name):
+    """Molecular volume Q of molecule `name` -- the factor Molecule uses to
+    link n and theta (theta = n*Q, model.py): the segment count for an
+    unsized monodisperse chain (also branched), the summed seg_size volume
+    for a sized one, the realized Nn for a polydisperse one. Read off a
+    throw-away System built from a copy of the settings, so it is exactly
+    the Molecule's own value. None when the molecule cannot be built
+    here."""
     try:
-        return float(System(_copy(settings)).molecules[name].N)
+        return float(System(_copy(settings)).molecules[name].Q)
     except Exception:
         return None
 
 
 def _set_scan_value(settings, key, name, prop, v):
     """Write one scan value into the settings. A molecule's theta and n are
-    LINKED (theta = n*N, cf. Namics Molecule::UpdateVarInfo), and Molecule
+    LINKED (theta = n*Q, cf. Namics Molecule::UpdateVarInfo), and Molecule
     takes theta over n when both are present -- so a scan of n on a
     molecule that declares theta (or inherited it from an earlier start)
     used to rewrite n while the declared theta held every row at the same
@@ -523,15 +525,15 @@ def _var_plan(settings):
             # theta and n are linked: start from the declared OTHER one,
             # converted (Namics PutVarInfo starts from the current amount)
             other = last(block, "n" if prop == "theta" else "theta")
-            N = _mol_length(settings, name) if other is not None else None
-            if other is not None and N:
-                cur = (float(other) * N if prop == "theta"
-                       else float(other) / N)
+            Q = _mol_volume(settings, name) if other is not None else None
+            if other is not None and Q:
+                cur = (float(other) * Q if prop == "theta"
+                       else float(other) / Q)
             elif other is not None:
                 raise ValueError(
                     f"{where} : scan : {prop}: mol '{name}' declares the "
                     f"linked quantity instead; declare '{prop}' explicitly "
-                    "(its chain length could not be determined)")
+                    "(its molecular volume could not be determined)")
         if cur is None:
             # a chi given on the PARTNER's block is this pair's value too
             # (the table is symmetric): start the scan there, not at 0
@@ -668,16 +670,16 @@ def _search_start(settings, search):
     item, obj, prop = search
     molp = settings.get(("mol", obj), {})
     v = last(molp, prop)
-    if v is None and prop == "theta":          # theta implied by n*N
+    if v is None and prop == "theta":          # theta implied by n*Q
         n = last(molp, "n")
-        comp = last(molp, "composition")
-        if n is not None and comp is not None:
-            from .model import parse_composition
-            try:
-                N = sum(c for _, c in parse_composition(comp))
-                return float(n) * N
-            except Exception:
-                pass
+        if n is not None:
+            # the molecular volume Q (the segment count of an unsized
+            # chain, the summed seg_size of a sized one, the realized Nn
+            # of a polydisperse one), exactly like Molecule's own
+            # theta = n*Q default
+            Q = _mol_volume(settings, obj)
+            if Q:
+                return float(n) * Q
     if v is None:
         raise ValueError(
             f"var search: mol '{obj}' must declare an initial '{prop}' "

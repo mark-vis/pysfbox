@@ -518,8 +518,9 @@ mon : NAME : param : value
 
 `NAME` is the segment name used in compositions and `chi` cross-references.
 Parameters are read with override (last-wins) semantics; only `freedom`, the
-electrostatic and range parameters below, plus any `chi_*` interactions are
-interpreted at the `mon` level. Segment output properties (`phi`, `u`, moments,
+electrostatic and range parameters below, `seg_size` (see Variable segment
+size under `mol`), plus any `chi_*` interactions are interpreted at the `mon`
+level. Segment output properties (`phi`, `u`, moments,
 …) are requested via `kal`/`pro` output lines, not set here.
 
 ### Freedom
@@ -648,6 +649,7 @@ state explicitly, and states inherit their parent mon's χ unless overridden.
 | `valence` | real (units of e) | `0` | fixed charge per segment |
 | `epsilon` | real | `80` | relative permittivity of this segment (water-like default) |
 | `e.psi0/kT` | real | — | fixed dimensionless surface potential (electrode); requires `freedom : frozen` |
+| `seg_size` | `l`, `b`, or real > 0 | `b` | segment LINEAR size in units of the bond length b: `b` = 1 (classic), `l` = 1/fjc (the refined grit size), a number = any linear size. Stored as the volume v = s³. The valence is per particle, so the charge density seen by Poisson is valence·φ/v; the Born term scales with v. Single-segment molecules and mixed-size LINEAR chains (planar, hexagonal; see Variable segment size under `mol`) |
 
 - **Bulk electroneutrality.** With a `neutralizer` (one molecule with
   `freedom : neutralizer`) its bulk fraction is set by electroneutrality at
@@ -739,8 +741,8 @@ an unknown monomer raises `mol <name>: unknown mon '<mon>'`.
 | `composition` | architecture string (see below) | — (required) | chain sequence/topology |
 | `freedom` | `free`, `restricted`, `solvent`, `neutralizer` | — (required) | how the amount is fixed (see below) |
 | `phibulk` | real in [0, 1] | — (required for `free`) | bulk volume fraction (used by `free`) |
-| `theta` | real ≥ 0 | `n * N` (`restricted` needs `theta` or `n`) | total amount ∑<sub>z</sub>L(z)φ(z) (used by `restricted`) |
-| `n` | real ≥ 0 | `0.0` | number of chains; only sets the `theta` default (`theta = n·N`, N the realized number-average length M<sub>n</sub> for a polydisperse molecule) |
+| `theta` | real ≥ 0 | `n * Q` (`restricted` needs `theta` or `n`) | total amount ∑<sub>z</sub>L(z)φ(z) (used by `restricted`) |
+| `n` | real ≥ 0 | `0.0` | number of chains; only sets the `theta` default (`theta = n·Q`, Q the molecular volume: the segment count N for unsized monodisperse chains, the summed `seg_size` volumes for sized ones, the realized M<sub>n</sub> for polydisperse ones) |
 | `ring` | `true`/`false` | `false` | ring topology — **raises** `NotImplementedError` if true |
 | `dispersity` | real ≥ 1 | `1.0` | one-pass polydispersity PDI = M<sub>w</sub>/M<sub>n</sub> of the largest block (see Polydispersity below) |
 | `distribution` | `schulz_zimm`, `lognormal`, `normal`/`gaussian`, `poisson`, `flory` | `schulz_zimm` | the length-distribution family (see Polydispersity below); `poisson`/`flory` have a determined PDI and make the chain polydisperse by the keyword alone |
@@ -999,6 +1001,74 @@ window warning), `tests/poly_floating_anchors.py` (floating restricted,
 incl. a charged per-length enumeration and the free/restricted duality),
 `tests/poly_thermo_identities.py`, `tests/poly_omega_density.py`.
 
+### Variable segment size — `seg_size`
+
+`mon : X : seg_size : l | b | <real>` gives a segment a volume different
+from the classic b³. `b` = 1 (default, classic); `l` = linear size b/fjc
+(the refined grit); a number = any linear size s in b units. Internally the
+segment carries the **volume v = s³**; a particle couples to the packing
+and Born fields in proportion to v (its Boltzmann weight is `exp(−v·w)`, w
+the field per unit volume), to the electrostatic potential in proportion
+to its charge, and is **counted** by volume everywhere (molecule number
+n = θ/Q with Q the summed segment volumes, chemical potential, the ideal
+term of Ω). The charge density seen by Poisson is Σ z·φ/v (z the valence)
+— a small ion at the same volume fraction carries proportionally more
+charge. A `seg_size` on a frozen segment is ignored with a warning (a wall
+has no translational thermodynamics).
+
+Supported for **single-segment molecules** (solvent, ions, monomeric
+displacers) on every lattice and geometry, and for **mixed-size LINEAR
+chains**: a bond between linear sizes s_a and s_b has span
+m = (s_a+s_b)/2·fjc refined layers, and each bond uses the
+uniform-projection stencil at its own span (overlap of each refined cell
+with [−m, m], fractional end cells, weights summing to 1; the classic
+refined-FJC weights are the m = fjc member, the hexagonal stencil the
+m = 1 member). Mixed chains therefore require `gradients : 1`,
+`geometry : planar`, `lattice_type : hexagonal`, and every bond span
+within [1, fjc]: a bond of two small segments needs a fine enough
+`FJC_choices` to be resolved (the error names the value needed), and chain
+segments larger than `b` (span above fjc) raise. Branched and polydisperse
+molecules with mixed segment sizes raise `NotImplementedError` (a
+polydisperse chain in a sized solvent is fine: the sizes belong to other
+molecules).
+
+Conventions to mind:
+
+- **χ is per b³ of contact volume**: a size-v particle with `chi_X : c`
+  contributes v·c per particle. Rescale per-molecule tabulations: the
+  Flory χ per solvent molecule (the quantity from Hansen parameters with
+  the solvent's molar volume) is χ' = v·χ, so χ' = ½ (`chi_X : 0.5/v`) is
+  the θ condition of a solvent of volume v. For two monomeric species of
+  volumes v_A and v_B the critical point is
+  χ_c = ½(1/√v_A + 1/√v_B)² per site.
+- `mol : X : n` counts molecules; the amount is θ = n·Q.
+- The thermodynamics is the sized Flory–Huggins generalisation:
+  βμ = ln φ + 1 − Q·Σ_j φ_j/Q_j + Q·(χ terms with volume fractions).
+- The solver iterates the per-molecule field v·w and scales the residual
+  rows by v, which keeps the equations well conditioned when a small
+  solvent's per-site χ is large; the converged state does not depend on
+  this choice.
+- Two-phase interfaces on a coarse lattice carry the
+  **interface-pinning artifact** (also at v = 1 and in Namics): sharp
+  interfaces shift the apparent coexistence; mild quenches and refined
+  lattices (`FJC_choices`) reduce it.
+
+Validated (`tests/varsize_anchors.py`): v = 1 bit-identical; uniform ideal
+μ equal to the sized-FH closed form at machine precision (v = 8 and 1/8);
+dF/dθ equal to the exchange potential μ_i/Q_i − μ_s/Q_s; the Legendre
+closure F = Ω + Σ nμ (neutral and with sized ions); a v = 8 / v = 1
+monomer pair demixes onto the hand-solved sized-FH **binodal** (3e-6),
+with the size-shifted critical point; for mixed chains an independent
+brute-force propagator (dense stencil matrices) reproduces G_N and the full
+φ profile, the ideal chain gives G_N = V and the sized-FH μ in 0
+iterations, and FJC 5 vs 9 agree on θ_exc within 3e-3. Regressions
+`tests/varsize_displacer.in` (small neutral displacer vs an adsorbing
+polymer), `tests/varsize_ions.in` (polyelectrolyte with small salt ions),
+`tests/varsize_edl_fjc.in` (`l` ions in a double layer at
+`FJC_choices : 5`), `tests/varsize_chain.in` / `varsize_chain_uniform.in`
+(mixed-size chains), `tests/varsize_poly_brush.in` (two grafted
+populations, one Schulz–Zimm, in a binary sized solvent).
+
 ### See also
 
 - `mon` — segment declarations (`freedom`, `chi_*`, `valence`, `pinned_range`),
@@ -1145,6 +1215,12 @@ consequences you must respect:
   `log10 D` once for each dissolved ion the equilibrium nets out: a monoprotic
   acid `AH + H2O = A⁻ + H3O⁺` uses `pK_lattice = pKa_molar + log10 D`; water
   autoionization `2 H2O = H3O⁺ + OH⁻` uses `pKw_lattice = pKw_molar + 2·log10 D`.
+- **Sized water.** These formulas assume the water mon occupies one site
+  (`seg_size` 1, the default). A water mon of volume `v_W` holds `1/v_W` molecules
+  per site, so every `D` above becomes `D/v_W`: `pH_molar = −log10(alphabulk_H3O)
+  − log10 D + log10 v_W`, `pK_lattice = pKa_molar + log10 D − log10 v_W`,
+  `pKw_lattice = pKw_molar + 2·(log10 D − log10 v_W)`. (At `v_W = 0.125` the
+  unsized recipe for pH 3 gives a true pH of 2.1.)
 
 Worked, bondlength 3 Å (`D ≈ 61.5 M`, `log10 D ≈ 1.79`):
 
@@ -1253,9 +1329,9 @@ sys : NN : initial_guess : polymer_adsorption
 | `constraint` | `delta` | (off) | pin an interface — see the delta-constraint subsection below |
 | `delta_range` | `(z)` or `(z1);(z2);...` | — | the pinned site(s), required with `constraint : delta` |
 | `delta_molecules` | `A;B` | — | the two molecules whose local density difference is pinned; A is the first name |
-| `phi_ratio` | positive real or `critical_ratio` | — | sets the pinned difference φ_A − φ_B = (r−1)/(r+1); this equals the ratio φ_A/φ_B = r only where φ_A + φ_B = 1; to pin an existing (unconstrained) state, declare r = (1+d)/(1−d) with d = φ_A − φ_B read from the unconstrained profiles; `critical_ratio` = √(N_B/N_A), the Flory–Huggins critical composition φ_A/φ_B of the pair (Namics uses √(N_A/N_B), the inverse — deliberate deviation since 7 Oct 2026) |
+| `phi_ratio` | positive real or `critical_ratio` | — | sets the pinned difference φ_A − φ_B = (r−1)/(r+1); this equals the ratio φ_A/φ_B = r only where φ_A + φ_B = 1; to pin an existing (unconstrained) state, declare r = (1+d)/(1−d) with d = φ_A − φ_B read from the unconstrained profiles; `critical_ratio` = √(Q_B/Q_A) (Q the molecular volume, = N for unit-size segments), the Flory–Huggins critical composition φ_A/φ_B of the pair (Namics uses √(N_A/N_B), the inverse — deliberate deviation since 7 Oct 2026) |
 | `delta_range_units` | `bondlength` / `gritsize` | — | required at `FJC_choices > 3`: `delta_range` in layers (×fjc) or refined sub-layers. A bondlength layer n pins the outermost of its fjc sub-layers — refined site `fjc−1+n·fjc`, which is `.pro` coordinate x = n − 1/(2·fjc) (fjc = 1: the familiar n − 0.5) |
-| `X` | `F-mol1-mol2-...-(s_i,s_j,n)-...` or `?` | — | the Namics characteristic function, printed by `kal : sys : NN : X`: X = F − Σ<sub>listed</sub> n<sub>i</sub>μ<sub>i</sub> − Σ n·θ<sub>s_i</sub>·μ<sub>s_j</sub>. A bare molecule name subtracts that molecule's n·μ (repeats allowed); `(s_i,s_j,n)` subtracts n × the amount θ of state s_i (summed over all sites and molecules) × the chemical potential `mu-<s_j>` of state s_j, which must be a state of exactly ONE monomeric molecule. Whitespace is free. The first item must be `F`; `X : ?` prints the help and stops, like every malformed entry (a `ValueError` naming the entry, raised before the solve). Typical use: `F-water-Na-Cl` = Ω + Σ μ n over the molecules NOT listed, i.e. the potential canonical in a grafted/pinned/surface-group molecule and grand in every mobile one. Deviations from Namics, all deliberate: a state μ without a single monomeric host raises (Namics prints a warning, uses μ = 0, and reuses the previous entry's μ for later misses); `mu-<state>` is computed fresh (inside a var scan Namics accumulates it, so its X with a state entry is wrong from the second row); `X : F` prints F (Namics prints nothing). Oracle-validated to 2e-11 (`tests/namics_X.in`) |
+| `X` | `F-mol1-mol2-...-(s_i,s_j,n)-...` or `?` | — | the Namics characteristic function, printed by `kal : sys : NN : X`: X = F − Σ<sub>listed</sub> n<sub>i</sub>μ<sub>i</sub> − Σ n·(θ<sub>s_i</sub>/v<sub>i</sub>)·μ<sub>s_j</sub>. A bare molecule name subtracts that molecule's n·μ (repeats allowed); `(s_i,s_j,n)` subtracts n × the number of s_i units θ<sub>s_i</sub>/v<sub>i</sub> (θ<sub>s_i</sub> the volume amount of state s_i summed over all sites and molecules, v<sub>i</sub> the `seg_size` volume of the segment carrying it; for unit segments, as in Namics, the number equals θ<sub>s_i</sub>) × the chemical potential `mu-<s_j>` of state s_j, which must be a state of exactly ONE monomeric molecule. Whitespace is free. The first item must be `F`; `X : ?` prints the help and stops, like every malformed entry (a `ValueError` naming the entry, raised before the solve). Typical use: `F-water-Na-Cl` = Ω + Σ μ n over the molecules NOT listed, i.e. the potential canonical in a grafted/pinned/surface-group molecule and grand in every mobile one. Deviations from Namics, all deliberate: a state μ without a single monomeric host raises (Namics prints a warning, uses μ = 0, and reuses the previous entry's μ for later misses); `mu-<state>` is computed fresh (inside a var scan Namics accumulates it, so its X with a state entry is wrong from the second row); `X : F` prints F (Namics prints nothing). Oracle-validated to 2e-11 (`tests/namics_X.in`) |
 | `compute_kJ0` | anything | — | **refused** (`NotImplementedError`): Namics' `kJ0`/`kbar` columns are the bare first/second moments of the planar grand-potential density (taken about z = 0, a Namics bug), not the Helfrich constants kappa·J0 and kbar of a self-consistent film — they miss the chain-end, bulk-jump and χ site-average contributions. Remove the line. The Helfrich constants follow from curved ladders (fit the grand potential of cylinders and spheres against 1/R); the PySFBox development version also computes them from one flat film |
 
 **`initial_guess`.** Applied only to the first calculation of a run (exactly
@@ -1600,7 +1676,7 @@ Types: `int` → `%d`, `real` → `%.16e`, `string` → printed bare (like Namic
 | `mol` | `phibulk` | real | bulk volume fraction (for a floating restricted molecule the implied bulk θ/GN, per length for a polydisperse one) |
 | `mol` | `Mu`, `MU`, `mu` | real | chemical potential μ (for a polydisperse molecule the number average of the per-length μ<sub>n</sub>; NiN with a note for a FREE polydisperse molecule, see Polydispersity). An ABSENT molecule (free with `phibulk : 0`, restricted with θ = 0) prints `-inf` (ln 0), as in Namics; a present molecule whose ln G_N is not finite prints NiN with a note. The characteristic function `sys : X` skips an absent molecule's n·μ term (it is 0), and a `mu` search target refuses a probe on an absent molecule |
 | `mol` | `mu-<state>` | real | per-state μ = μ + ln(α_bulk,state), for chain-length-1 molecules only |
-| `mol` | `n` | real | number of molecules θ/N (N the realized M<sub>n</sub> for a polydisperse molecule; NiN with a note for a FREE polydisperse molecule, see Polydispersity) |
+| `mol` | `n` | real | number of molecules θ/Q, Q the molecular volume (= N for unit-size segments; the summed segment volumes v = seg_size³ for a sized molecule; the realized M<sub>n</sub> for a polydisperse one; NiN with a note for a FREE polydisperse molecule, see Polydispersity) |
 | `mol` | `N`, `chainlength` | int | chain length (segments); for a polydisperse molecule the realized number-average length (a real) |
 | `mol` | `GN` | real | single-chain partition function G_N (exact up to the double range; `inf` with a warning beyond it — μ and θ use ln G_N and stay exact). For a restricted polydisperse molecule the exact effective G_N of the length mixture; NiN with a note for a FREE polydisperse molecule (see Polydispersity) |
 | `mol` | `phiMax` | real | max φ over the free interior sites (frozen sites excluded) |
@@ -1631,7 +1707,7 @@ Types: `int` → `%d`, `real` → `%.16e`, `string` → printed bare (like Namic
 | `mol` | `phi` | volume-fraction profile of the molecule |
 | `mol` | `phi-<n>` | per-length profile of a **polydisperse** molecule: the density of the total-length-n chains alone (n as in the `.dist` file; one propagation in the converged field), summing to `phi` over the support. A length outside the realized distribution warns and writes zeros; on a monodisperse molecule the property is unknown (skipped with a warning). PySFBox extension |
 | `mon` | `phi` | volume-fraction profile of the monomer |
-| `mon` | `u` | self-consistent potential field u(z) of the monomer: the full exponent of its Boltzmann weight, `w + v·ψ − ε·EE` (w the per-site field the solver iterates, v the valence, EE the field energy), so a free monomer has φ = φ_b·exp(−u) |
+| `mon` | `u` | self-consistent potential field u(z) of the monomer: the full exponent of its Boltzmann weight, `v·w + z·ψ − v·ε·EE` (w the per-site field, v = `seg_size`³ the segment volume, z the valence, EE the field energy), so a free monomer has φ = φ_b·exp(−u) |
 | `mon` | `phi-<state>` | per-state density profile (parent-monomer output) |
 | `mon` | `alpha-<state>` | per-state degree-of-dissociation profile α(z) |
 | `mon` | `u-<state>` | per-state potential field, the full exponent as for `u` (matches Namics' `u-<state>`) |
@@ -1863,7 +1939,7 @@ var : mol-pol : phibulk : 0.1
 Any other item (`lat`/`mon`/`state`/`reaction` search) or other property raises
 `NotImplementedError`. The molecule must **declare an initial value** of the
 searched quantity (the search starts from it; `theta` may be implied by
-`n × chainlength`). When later `start` blocks re-trigger the same search (a
+`n × Q`, Q the molecular volume: the chain length unless a segment is sized). When later `start` blocks re-trigger the same search (a
 sweep: the accumulated `var` lines stay active), each search **starts from
 the previous start's found root** rather than the declared value — the sweep
 analogue of the field warm start (the root is unique, so only the path
