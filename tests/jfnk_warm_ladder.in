@@ -1,0 +1,57 @@
+// jfnk_warm_ladder.in -- regression for `newton : ... : method : jfnk-warm`
+// (24 Jul 2026): JFNK primary on WARM CONTINUATION solves only, the
+// branch-following pseudohessian on cold/first solves. A two-start brush
+// ladder: start 1 is COLD (must run the pseudohessian -- observed 27 its,
+// vs 9 Newton steps if JFNK ran), start 2 bumps theta 3 -> 6 warm (JFNK,
+// ~8 Newton steps where the pseudohessian re-grinds). The committed
+// reference was generated from the DEFAULT cascade (no method line), so
+// this test guards jfnk-warm-vs-standard agreement on BOTH the cold and
+// the warm start -- like jfnk_brush.in does for plain jfnk.
+//
+// Motivation (a charged surfactant ladder, 24 Jul 2026): warm-started
+// JFNK did stiff loading stages in 21-70 Newton steps where the
+// pseudohessian needed 24-27k iterations, states verified identical; cold
+// starts keep the pseudohessian because a cold multi-solution solve can
+// land JFNK on the wrong SCF branch (the reverted auto path, 10 Jul).
+
+lat : mylat : n_layers : 80
+lat : mylat : lattice_type : simple_cubic
+lat : mylat : geometry : planar
+lat : mylat : gradients : 1
+lat : mylat : lowerbound : surface
+lat : mylat : upperbound : mirror
+
+mon : SURF : freedom : frozen
+mon : SURF : frozen_range : lowerbound
+
+mon : W : freedom : free
+mon : A : freedom : free
+mon : X : freedom : pinned
+mon : X : pinned_range : firstlayer
+
+mon : A : chi_W : 0.4
+
+mol : pol : composition : (X)1(A)49
+mol : pol : freedom : restricted
+mol : pol : theta : 3
+
+mol : water : freedom : solvent
+mol : water : composition : (W)1
+
+output : kal : append : false
+kal : mon : * : theta
+kal : mol : pol : chainlength
+
+output : pro : append : false
+pro : mon : A : phi
+pro : mol : pol : phi
+
+newton : isaac : method : jfnk-warm
+newton : isaac : tolerance : 1e-7
+newton : isaac : iterationlimit : 1000
+
+start
+
+mol : pol : theta : 6
+
+start

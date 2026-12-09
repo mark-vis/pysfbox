@@ -193,7 +193,11 @@ cold. Large cells converge more easily from below: if a cold start of a
 big box stalls (e.g. a large sphere around a long charged chain at low
 salt), run the `n_layers` ladder from the smallest cell up, so each step
 starts from the remapped previous solution. From the third scan step a
-secant extrapolation predicts the next step. These only shape the initial guess and cannot change what a converged
+secant extrapolation predicts the next step; where the profiles respond
+nonlinearly to the scanned parameter (an interface moving through the
+lattice, a stiff charged ladder) the predicted guess can be worse than the
+previous solution itself and cost several times the iterations, and
+`var : ... : extrapolate : false` switches it off for that scan. These only shape the initial guess and cannot change what a converged
 solution satisfies — but where several solutions exist (a symmetry-broken slab
 vs the uniform root) the seed picks the branch. For self-assembling structures
 an analytic starting field helps:
@@ -1048,6 +1052,19 @@ Conventions to mind:
   rows by v, which keeps the equations well conditioned when a small
   solvent's per-site χ is large; the converged state does not depend on
   this choice.
+- **Solver.** A collapsed brush in a small poor solvent has
+  polymer→solvent Jacobian entries of order χ'/v = 10–50 and the
+  default pseudohessian stalls on it. The cascade then runs a dense
+  finite-difference Newton automatically (the sized-system rescue, see
+  the solver cascade under `newton`). For ramps and scans of this class
+  (sized solvents, size or composition ladders) use
+  `newton : <name> : method : jfnk-warm` with
+  `newton : <name> : jfnk_precond : local`, and
+  `var : ... : extrapolate : false` on scans. When the JFNK stage stalls
+  on a sized system without the preconditioner, a note (once per start)
+  suggests it, and an unconverged sized solve names it in its error.
+  Regressions `tests/varsize_collapsed_brush.in`,
+  `tests/jfnk_precond_local.in`.
 - Two-phase interfaces on a coarse lattice carry the
   **interface-pinning artifact** (also at v = 1 and in Namics): sharp
   interfaces shift the apparent coexistence; mild quenches and refined
@@ -1404,12 +1421,22 @@ newton : NN : deltamax : 0.1
 
 | param | values | default | meaning |
 |---|---|---|---|
-| `tolerance` | float | `1e-7` | convergence threshold on the residual (the pseudohessian stage tests Namics' scaled norm; the fallback stages test `max|g|` directly) |
-| `iterationlimit` | int | `1000` | per-stage iteration budget |
-| `deltamax` | float | `0.1` | trust-region cap: max change in any potential per Newton step |
-| `m` | int | `8` | Anderson history depth (used by the Anderson fallback / `DIIS`/`Picard`/`LBFGS`) |
+| `tolerance` | float > 0 | `1e-7` | convergence threshold on the residual (the pseudohessian stage tests Namics' scaled norm; the fallback stages test `max|g|` directly) |
+| `iterationlimit` | whole number ≥ 0 | `1000` | per-stage iteration budget |
+| `deltamax` | float > 0 | `0.1` | trust-region cap: max change in any potential per Newton step |
+| `m` | whole number ≥ 0 | `8` | Anderson history depth (used by the Anderson fallback / `DIIS`/`Picard`/`LBFGS`) |
 | `method` | see table | `pseudohessian` | primary solver (see below) |
 | `engine` | see table | `numpy` | residual/kernel backend |
+| `jfnk_maxit` | whole number ≥ 1 | `max(60, iterationlimit/20)` | Newton-step budget of the JFNK stage (`method : jfnk` / `jfnk-warm`), decoupled from `iterationlimit`. Use it to CAP a stage you know is doomed (a cold multi-solution start where the root finder has no traction burns its whole budget before the cascade takes over). There is no default cap: on a stiff nucleation start the JFNK stage can be the one that converges the problem and need a few hundred steps |
+| `jfnk_precond` | `local` | (none) | right preconditioner for the Krylov solves of the JFNK stage: the per-site species-block Jacobian (each species responds locally, dφ/du = −vφ; one S×S solve per site, rebuilt every Newton step), with a 10× tighter Krylov forcing term (0.01). Changes the solver path, never the root. Built for **sized solvents** (`seg_size`), whose per-site couplings χ'/v are large and local: on a collapsed brush in two v = 0.074 solvents it cut GMRES from 200–550 to ~18 matvecs per Newton step and turned a stalling 231-start ramp workflow into a 2-minute run. With it, use `var : ... : extrapolate : false` on composition scans of this class. Regression `tests/jfnk_precond_local.in`. Opt-in by design: when the JFNK stage stalls on a sized system without it, a once-per-start note suggests it, and an unconverged sized solve names it in its error. Another value raises |
+| `krylov_tol` | float in (0, 1) | `0.1` (`0.01` with `jfnk_precond : local`) | forcing term of the JFNK stage: each Newton step's GMRES solve stops when its residual has fallen by this factor. A looser value buys cheaper Newton steps on a different Newton path; convergence is still certified on the same `max|g|`. Measured on one class (a charged spherical warm ladder, ~10k unknowns): `0.5` ran 2.3× faster; elsewhere it was slower (a benign 1-D brush ladder 0.87×, cold 2-D/3-D brushes 0.7–0.8×), and on a COLD multi-solution start a different Newton path can land on another root, so use it on warm continuation (`jfnk-warm`) and check one state against the default. A value that no JFNK stage used prints one note per input file (none on the cold first solve of `jfnk-warm`, which runs the pseudohessian by design). Regression `tests/jfnk_krylov_opts.in` |
+| `krylov_restart` | whole number ≥ 10 | `min(150, max(30, n_var/100))` | GMRES restart length (the cap on Krylov vectors per cycle) of the JFNK stage. Too short a restart wastes matvecs across restart cycles on ill-conditioned steps; the basis is allocated as used, so a large value costs memory only where GMRES needs it. Same note rule as `krylov_tol` |
+
+A value outside the range in the second column (`tolerance` or `deltamax`
+≤ 0, a negative or fractional `iterationlimit` or `m`, `jfnk_maxit` < 1,
+`krylov_tol` outside (0, 1), `krylov_restart` < 10) raises a `ValueError`
+naming the key. An unparseable value still falls back to the default with a
+warning, like Namics.
 
 Unknown `method` or `engine` values do **not** raise: a note is printed and
 PySFBox falls back to the default cascade / NumPy residual. This keeps
@@ -1422,6 +1449,9 @@ Namics inputs that name a solver PySFBox does not implement runnable.
 | `pseudohessian` | pseudohessian quasi-Newton (primary) | **default**; licensed translation of Namics `sfnewton.cpp` (Scheutjens variable-metric), Namics-like iteration counts |
 | `hessian` | full Hessian every iteration | Namics full-Hessian mode; faithful but usually slower (the trust region, not Hessian quality, limits stiff cases) |
 | `DIIS`, `Picard`, `LBFGS` | Anderson-accelerated Picard | Namics alternative methods all map onto PySFBox's Anderson mixing (type II) |
+| `newton` (`dense-newton`, `fd-newton`) | dense finite-difference-Jacobian Newton | PySFBox extension (`densenewton.py`, pure NumPy): a damped-Picard warmup, then SVD Levenberg–Marquardt Newton steps with a damping ladder and a line search, on a Jacobian assembled by finite differences (n_var + 1 residual evaluations per Jacobian, Broyden updates near the root; at most 300 Newton steps after a warmup of up to max(3000, `iterationlimit`) steps). Capped at 3000 variables: above that it is skipped with a note (once per input file) and the default cascade runs. A root finder (no branch-following); a stall falls through to the cascade. Also the cascade's automatic rescue stage for **sized** systems (see below) |
+| `jfnk` (`newton-krylov`) | matrix-free Newton-Krylov | PySFBox extension (`newtonkrylov.py`, pure NumPy): each Newton step solves J δ = −g with restarted GMRES on finite-difference Jacobian-vector products, with a backtracking line search; superlinear and often far faster on **stiff single-solution** problems, at any problem size. **Opt-in**: a root finder, so it does **not** branch-follow; do not use it for multi-solution continuation scans. The default cascade remains the fallback. Regression `tests/jfnk_brush.in` |
+| `jfnk-warm` | JFNK on warm continuation solves only | PySFBox extension: JFNK as the primary when the solve is a **warm continuation** (later `start`s, scan steps, search probes); cold/first solves keep the branch-following pseudohessian. The safe variant for staged workflows: measured 21–70 Newton steps where the pseudohessian ground 24–27k iterations on a stiff charged ladder, states identical. Still opt-in (a large jolt between starts can leave the basin). Once a ladder is on JFNK, keep it on JFNK (switching back mid-ladder measured 2.4× slower). Where the residual itself is the dominant cost (deep branched trees at moderate iteration counts) keep the default cascade: each JFNK Newton step costs 10–30 residual evaluations. Regression `tests/jfnk_warm_ladder.in` |
 
 #### `engine`
 
@@ -1433,22 +1463,36 @@ Namics inputs that name a solver PySFBox does not implement runnable.
 
 `newton` values feed `System.solve`, which tries stages in order and keeps the
 best iterate; a propagator death (`FloatingPointError`) in one stage falls
-through to the next:
+through to the next. The opt-in primaries run first: the dense Newton of
+`method : newton`, or JFNK (`method : jfnk`, and `jfnk-warm` on warm
+solves); a stall falls through to the stages below.
 
 0. **Pseudohessian primary** from the guess, budget `iterationlimit` — for
-   small problems (`n_var <= 4000`) and default methods.
+   small problems (`n_var <= 4000`) and default methods (also after a
+   stalled JFNK primary).
+
+   **0a. Sized-system rescue**: when the system has a `seg_size` ≠ 1 segment
+   and nothing has converged yet, the dense Newton of `method : newton` runs
+   from the original guess (the pseudohessian's stall iterate as a second
+   start, taken only when its residual is ten times smaller), for
+   `n_var <= 3000`. Not repeated after an explicit `method : newton`.
 
 1. **Anderson** (type II, with a 200-iteration damped-Picard warmup on cold
    starts; adaptive Tikhonov regularisation) — the fallback, the primary for
-   non-default `method` values, and the primary for large problems (`n_var >
-   4000`) in the public tree.
+   `DIIS`/`Picard`/`LBFGS`, and the primary of the default cascade for large
+   problems (`n_var > 4000`; `method : jfnk` runs the matrix-free
+   Newton-Krylov at any size).
 2. **Extended-budget pseudohessian** restarted from the original guess with
    budget `max(iterationlimit, 3000)`, for `n_var <= 4000`.
 3. **One-shot full-Hessian anchor** (gated on `max|g| < 0.5` and
    `n_var <= 1000`).
+4. **Newton polish** of a near-converged stall (`max|g| < 1e-3`,
+   `n_var <= 1000`): up to 30 undamped Newton steps on the finite-difference
+   Jacobian, for soft modes such as a free-floating lamella's lattice-pinned
+   translation.
 
 Non-convergence raises `RuntimeError` with actionable advice ("try a smaller
-`deltamax`"); converging to a negative solvent bulk fraction also raises (the
+`deltamax`"; on a sized system also the solver settings above); converging to a negative solvent bulk fraction also raises (the
 restricted `theta` values exceed what an equilibrium box can hold), and so does
 a bulk that needs a negative neutralizer fraction.
 
@@ -1866,6 +1910,7 @@ var : mol-poly : end_value : 100
 | `end_value` | real | — (required) | last value of the sweep |
 | `scale` | `linear` / `exponential` | `linear` | `linear` = constant step; `exponential` = log-spaced (see below) |
 | `steps` | int | `1` | **exponential only**: number of steps per decade |
+| `extrapolate` | `true` / `false` | `true` | the secant predictor `x0 = 2x_k − x_{k−1}` that seeds each scan step from the third on with the two previous solutions. `false`: every step starts from the previous solution as it is, exactly like the same ladder written as `start` blocks. Set it where the profiles respond nonlinearly to the scanned parameter: an oil droplet grown by a `theta` scan needed 43–44 pseudohessian iterations per step without the predictor and 100–137 with it; a 10k-variable charged spherical `theta` ladder needed 227 instead of 27 warm JFNK steps on one step. Keep the default for benign ramps. Any other value than true/false (or 1/0, yes/no, on/off) raises. PySFBox extension |
 
 - **Linear** produces `round((end − start)/step) + 1` values (both ends
   included). If `step` has the wrong sign for the direction, the count collapses

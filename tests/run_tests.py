@@ -80,7 +80,14 @@ GUARD_SCRIPTS = (("input_guards", "all guards raise"),
                  ("message_guards", "console notes and search diagnostics "
                   "as expected"),
                  ("sfbz_roundtrip", ".sfbz container == text output"),
-                 ("parallel_guards", "all parallel guards passed"))
+                 ("parallel_guards", "all parallel guards passed"),
+                 ("gmres_guards",
+                  "JFNK GMRES == the dense-basis GMRES; basis memory"),
+                 ("sized_solver_hint",
+                  "sized JFNK-stall note once per start, error advice"),
+                 ("solver_cascade_guards",
+                  "newton key ranges, method : newton above the cap, "
+                  "stage fall-through, sized rescue, extrapolate"))
 
 
 def _field(v, strings):

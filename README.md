@@ -140,7 +140,10 @@ byte for byte. Details: REFERENCE.md, "The `.sfbz` container"; module
   Legendre closure, the sized-FH binodal of a v = 8 / v = 1 monomer pair,
   and an independent brute-force propagator (`tests/varsize_anchors.py`);
   details: REFERENCE.md, "Variable segment size"; examples
-  `tests/varsize_*.in`.
+  `tests/varsize_*.in`. Collapsed brushes in small poor solvents stall the
+  pseudohessian; the solver cascade then runs a dense Newton rescue
+  automatically, and `method : jfnk-warm` with `jfnk_precond : local`
+  carries size and composition ramps (see **Solver** below).
 - **search / super-iteration**: `var : mol-X : search : theta` (or `n` /
   `phibulk`) paired with a target — `var : sys-NN : grand_potential : 0`,
   `... : free_energy : V`, or `var : mol-Y : mu / theta / n / phibulk : V` —
@@ -220,14 +223,24 @@ byte for byte. Details: REFERENCE.md, "The `.sfbz` container"; module
   `membrane_torus` raise a clear message.
 - **Solver**: the Namics pseudohessian quasi-Newton (a licensed Python
   translation of `sfnewton.cpp`) as primary, with Anderson-accelerated
-  Picard and two rescue stages as fallbacks (reads `newton : ... :
+  Picard and rescue stages as fallbacks (reads `newton : ... :
   tolerance / iterationlimit / deltamax / m / method`; the Namics `method`
   choices `pseudohessian` / `DIIS` / `Picard` / `LBFGS` / `hessian` map onto
   this cascade — `hessian` is the Namics full-Hessian mode, recomputing a
   finite-difference Hessian every iteration). Propagators are renormalised
   with log-domain bookkeeping, so long or strongly adsorbing chains cannot
   overflow. Large 2D/3D grids (beyond the dense pseudohessian) are handled
-  by the Anderson stage.
+  by the Anderson stage. Opt-in root finders (PySFBox extensions, pure
+  NumPy, always backed by the cascade): `method : newton` (dense
+  finite-difference-Jacobian Levenberg–Marquardt Newton, `densenewton.py`;
+  also the automatic rescue stage for `seg_size` systems), `method : jfnk`
+  (matrix-free Jacobian-free Newton–Krylov, `newtonkrylov.py`, any size)
+  and `method : jfnk-warm` (JFNK on warm continuation solves only: later
+  starts, scan steps, search probes), with `jfnk_maxit`, `jfnk_precond :
+  local`, `krylov_tol` and `krylov_restart`; they do not branch-follow like
+  the pseudohessian, so they are opt-in. `var : ... : extrapolate : false`
+  switches off a scan's secant predictor, where it seeds worse than the
+  previous solution (an interface moving through the lattice).
 - **Output**: `.kal` (header + one row per calculation/var step, `%.16e`)
   and `.pro` (x at half-integer layers + `%.20g` columns), with Namics file
   numbering. Unknown output properties print `NiN` plus a warning — exactly
@@ -277,6 +290,8 @@ roadmap for extensions:
 | `reactions.py` | internal states, reactions, bulk ionisation solve | `state.cpp`, `reaction.cpp` |
 | `system.py` | residual, masks, observables, solver cascade, initial guesses | `system.cpp`, `solve_scf.cpp` |
 | `sfnewton.py` | pseudohessian quasi-Newton (licensed translation) | `sfnewton.cpp` |
+| `densenewton.py` | dense finite-difference-Jacobian Levenberg–Marquardt Newton (`method : newton`, sized-system rescue) | — |
+| `newtonkrylov.py` | matrix-free Jacobian-free Newton–Krylov with restarted GMRES (`method : jfnk` / `jfnk-warm`) | — |
 | `progress.py` | live one-line solver status on stderr (interactive terminals only) | — |
 | `parallel.py` | the `-j` process pool: Slurm/affinity-aware worker count, `spawn` workers with one BLAS thread each | — |
 | `output.py`, `runner.py` | .kal/.pro writers, start/var loops, search | `output.cpp`, `namics.cpp`, `variate.cpp` |
@@ -291,8 +306,9 @@ The primary solver IS the Namics quasi-Newton (pseudohessian): `sfnewton.py`
 is a faithful, licensed Python translation of `sfnewton.cpp`, run from the
 warm-start guess with Namics-like iteration counts. Anderson-accelerated
 Picard (with a damped-Picard warmup on cold starts) is the fallback, plus
-two rescue stages (extended-budget pseudohessian, one-shot full-Hessian
-anchor) for the stiffest cases. This converges the entire shipped
+rescue stages (extended-budget pseudohessian, one-shot full-Hessian
+anchor, a Newton polish of near-converged stalls, and a dense Newton for
+systems with `seg_size` segments) for the stiffest cases. This converges the entire shipped
 validation set, including the extreme corner — very strong adsorption of very long
 chains (the shipped `homopolymer_adsorption.in`, N = 10000, chi_Si = -6)
 converges via the extended rescue and matches the compiled Namics exactly.

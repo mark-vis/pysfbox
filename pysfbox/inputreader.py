@@ -83,6 +83,25 @@ def last(params, key, default=None):
     return v[-1] if v else default
 
 
+_TRUE, _FALSE = ("true", "1", "yes", "on"), ("false", "0", "no", "off")
+
+
+def parse_bool(value, where, default=False):
+    """A boolean keyword value: true/1/yes/on or false/0/no/off (any case);
+    None -> default. Anything else RAISES with the keyword named (an
+    unrecognised value read silently as one of the two would run a
+    different calculation than the one written)."""
+    if value is None:
+        return default
+    v = str(value).strip().lower()
+    if v in _TRUE:
+        return True
+    if v in _FALSE:
+        return False
+    raise ValueError(f"{where} : {value} is not a boolean (write true or "
+                     "false)")
+
+
 def get_blocks(settings, key):
     """All (name, params) blocks for a keyword, in input order."""
     return [(name, params) for (k, name), params in settings.items()
