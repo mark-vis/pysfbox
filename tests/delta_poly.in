@@ -1,0 +1,51 @@
+// DELTA constraint x POLYDISPERSITY regression (30 Jul 2026): a
+// POLYDISPERSE delta molecule -- the composition a polydisperse-micelle
+// compression needs (delta-pin the interface of a theta-specified
+// polydisperse aggregate). A floating restricted lognormal oil is
+// delta-pinned against the solvent at z = 8 near an attracting wall
+// (asymmetric on purpose: a symmetric mirror-mirror demixing box is
+// BISTABLE -- the slab condenses on either side of the pin -- and any
+// 1e-16 rounding difference picks a different branch; that is physics, not
+// a bug, but useless as a regression). Poly delta molecules propagate
+// through the per-molecule modified-G1 dict like every delta molecule;
+// the implied bulk composes: pb from the beta-modified stem.
+lat : NN : n_layers : 40
+lat : NN : geometry : planar
+lat : NN : lowerbound : surface
+
+mon : S : freedom : frozen
+mon : S : frozen_range : lowerbound
+mon : A : freedom : free
+mon : A : chi_W : 0.8
+mon : A : chi_S : -1.0
+mon : W : freedom : free
+
+mol : oil : composition : (A)30
+mol : oil : freedom : restricted
+mol : oil : theta : 3.0
+mol : oil : dispersity : 1.3
+mol : oil : distribution : lognormal
+
+mol : W : composition : (W)1
+mol : W : freedom : solvent
+
+sys : NN : constraint : delta
+sys : NN : delta_range : (8)
+sys : NN : delta_molecules : oil;W
+sys : NN : phi_ratio : 1.0
+
+newton : n : tolerance : 1e-9
+
+output : kal : append : false
+kal : mol : oil : theta
+kal : mol : oil : phibulk
+kal : mol : oil : theta_exc
+kal : sys : NN : phi_ratio
+kal : sys : NN : grand_potential
+kal : sys : NN : free_energy
+
+output : pro : append : false
+pro : mol : oil : phi
+pro : sys : NN : beta
+
+start

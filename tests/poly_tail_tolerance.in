@@ -1,0 +1,47 @@
+// Polydisperse grafted brush with a FAT tail (Schulz-Zimm PDI 2, block
+// Mn 50) and `tail_tolerance : 1e-8`: the length window is sized so at
+// most 1e-8 of the block's weight lies beyond it (here 1077 = 21.5 Mn
+// instead of 6*Mn+60 = 360), and the support prune is skipped. Guards the
+// knob (20 Nov 2026): the realized block PDI is the
+// unclipped 1.9802 (default window: 1.9523; kal Mn/PDI include the X graft), no clip warning.
+// No Namics oracle (PySFBox extension); the default window is guarded by
+// poly_brush.in / poly_distributions.in.
+lat : flat : n_layers : 60
+lat : flat : geometry : flat
+lat : flat : lattice_type : hexagonal
+lat : flat : lowerbound : surface
+lat : flat : upperbound : mirror
+
+mon : S : freedom : frozen
+mon : S : frozen_range : lowerbound
+mon : W : freedom : free
+mon : A : freedom : free
+mon : X : freedom : pinned
+mon : X : pinned_range : firstlayer
+
+mon : A : chi_W : 0.5
+
+mol : brush : composition : (X)1(A)50
+mol : brush : freedom : restricted
+mol : brush : theta : 5
+mol : brush : dispersity : 2.0
+mol : brush : tail_tolerance : 1e-8
+
+mol : water : freedom : solvent
+mol : water : composition : (W)1
+
+newton : isaac : method : pseudohessian
+newton : isaac : tolerance : 1e-8
+newton : isaac : iterationlimit : 10000
+
+output : kal : append : false
+kal : mon : A : theta
+kal : mon : X : theta
+kal : mol : brush : Mn
+kal : mol : brush : PDI
+kal : sys : NN : grand_potential
+output : pro : append : false
+pro : mon : A : phi
+pro : mon : X : phi
+pro : mon : W : phi
+start

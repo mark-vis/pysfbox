@@ -521,6 +521,46 @@ class Lattice1D:
         gb = self.set_bounds(gs, lower_value=lv, upper_value=upper_value)
         return G1 * self.site_average(gb)
 
+    # -- stacked variants (same semantics, applied to every row of a (K, M)
+    #    array at once; used by the one-pass polydisperse machinery) ---------
+    def set_bounds_many(self, F, lower_value=None, upper_value=None):
+        """set_bounds for a stack of profiles F (K, M); returns a copy."""
+        F = F.copy()
+        fjc, MX = self.fjc, self.MX
+        for k in range(fjc):
+            lo, hi = k, MX + fjc + k
+            if lower_value is not None:
+                F[:, lo] = lower_value
+            elif self.lowerbound == "surface":
+                F[:, lo] = 0.0
+            else:
+                F[:, lo] = F[:, 2 * fjc - k - 1]
+            if upper_value is not None:
+                F[:, hi] = upper_value
+            elif self.upperbound == "surface":
+                F[:, hi] = 0.0
+            else:
+                F[:, hi] = F[:, MX + fjc - k - 1]
+        return F
+
+    def site_average_many(self, F):
+        """site_average of every row of F (K, M); bounds must be set."""
+        out = np.zeros_like(F)
+        if self.fjc == 1:
+            out[:, 1:-1] = (self.l_1[1:-1] * F[:, :-2]
+                            + self.l0[1:-1] * F[:, 1:-1]
+                            + self.l1[1:-1] * F[:, 2:])
+            return out
+        for c in range(self.FJC):
+            d = c - self.fjc
+            if d == 0:
+                out += self.LAM[c] * F
+            elif d > 0:
+                out[:, :-d] += self.LAM[c][:-d] * F[:, d:]
+            else:
+                out[:, -d:] += self.LAM[c][-d:] * F[:, :d]
+        return out
+
     # -- observables --------------------------------------------------------
     def weighted_sum(self, X):
         return float(np.dot(X[self.iv], self.L[self.iv]))

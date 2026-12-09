@@ -1,0 +1,63 @@
+// FREE (non-grafted) polydispersity regression (30 Jul 2026, roadmap item
+// 3): a free polydisperse
+// HOMOPOLYMER -- no graft block, the declared lognormal applies to the
+// TOTAL length -- adsorbing from a phibulk reservoir (onepass_free:
+// absolute c*f(n) seeds, suffix-log-product
+// frames, no per-length partition function). Adsorption FRACTIONATION in
+// the phi-<n> columns: long chains enrich at the wall relative to their
+// bulk weight fractions. VALIDATED (tests/poly_free_anchors.py, 30
+// Jul 2026): far-field phi == phibulk at the solver floor (algebraic
+// identity of the pass); phi-<n> superposition == one-pass at 1e-15;
+// INDEPENDENT enumeration (one monodisperse free mol per length, same
+// field) == one-pass at 1.2e-15; dispersity 1.0 bit-identical to the
+// monodisperse free chain.
+lat : NN : n_layers : 60
+lat : NN : geometry : planar
+lat : NN : lowerbound : surface
+
+mon : S : freedom : frozen
+mon : S : frozen_range : lowerbound
+mon : A : freedom : free
+mon : A : chi_S : -1.5
+mon : A : chi_W : 0.3
+mon : W : freedom : free
+
+mol : pol : composition : (A)50
+mol : pol : freedom : free
+mol : pol : phibulk : 0.02
+mol : pol : dispersity : 1.5
+mol : pol : distribution : lognormal
+
+mol : W : composition : (W)1
+mol : W : freedom : solvent
+
+newton : n : tolerance : 1e-8
+
+output : kal : append : false
+kal : mol : pol : theta
+kal : mol : pol : theta_exc
+kal : mol : pol : phibulk
+kal : mol : pol : Mn
+kal : mol : pol : Mw
+kal : mol : pol : PDI
+// SYSTEM vs BULK realized moments (dual_distributions): free DECLARES the
+// bulk side, so PDI_bulk == PDI(declared) and the _sys family shows the
+// adsorption fractionation (Mw_sys 82.4 > Mw_bulk 74.0 at creation)
+kal : mol : pol : Mn_sys
+kal : mol : pol : Mw_sys
+kal : mol : pol : PDI_sys
+kal : mol : pol : Mn_bulk
+kal : mol : pol : Mw_bulk
+kal : mol : pol : PDI_bulk
+kal : sys : NN : free_energy
+
+output : pro : append : false
+pro : mol : pol : phi
+pro : mol : pol : phi-20
+pro : mol : pol : phi-50
+pro : mol : pol : phi-120
+
+output : dist : append : false
+dist : mol : pol : f
+
+start
