@@ -1338,8 +1338,8 @@ class Molecule:
         if len(suf) > 1:
             raise NotImplementedError(
                 f"mol {self.name}: polydisperse with a multi-segment tail "
-                f"({suf}) is not supported yet (it is on the roadmap, and "
-                "complaining to the maintainer has historically worked)")
+                f"({suf}) is not supported yet; use a single terminal "
+                "segment, or enumerate the lengths as separate mol blocks")
         total_dist = False
         if not pre:
             # polydisperse HOMOPOLYMER (e.g. (A)100 + distribution), free OR
@@ -1362,8 +1362,7 @@ class Molecule:
                     f"mol {self.name}: dispersity on a block of length "
                     f"{Nn_block} that starts the chain: a distributed block "
                     "needs at least 2 segments (one seeds the propagation "
-                    "stem). A polydisperse monomer is a contradiction in "
-                    "terms; declare the mean block length instead")
+                    "stem); declare the mean block length instead")
             pre = [self.dist_mon]
             total_dist = True
         self._pre_mons = pre
