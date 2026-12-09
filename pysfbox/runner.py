@@ -265,8 +265,13 @@ def _newton_options(settings):
                       "default solver cascade")
         eng = substitute_aliases(last(params, "engine"), settings)
         if eng and eng.strip().lower() not in ("numpy", "np"):
-            print(f"  note: newton engine '{eng}' unknown; "
-                  "using the NumPy residual")
+            # `engine` is a PySFBox key (Namics has none in `newton`); this
+            # release has one engine, and a requested engine never falls
+            # back silently
+            raise NotImplementedError(
+                f"newton : {name} : engine : {eng.strip()} is not available: "
+                "this release of PySFBox has only the numpy engine. Remove "
+                "the engine line (or write 'engine : numpy').")
     return opts
 
 
