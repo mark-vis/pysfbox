@@ -1,0 +1,58 @@
+// VARIABLE SEGMENT SIZE regression, charged (seg_size, synced from
+// pysfbox-dev): a polyelectrolyte at an adsorbing wall with SMALL salt
+// ions (seg_size 0.6 linear -> v = 0.216 b^3). The three scalings are
+// exercised: packing ~ v (exp(-v w)), Coulomb ~ valence (z psi,
+// unscaled), Born ~ v (v eps EE); the Poisson SOURCE is charge per
+// volume, sum z phi / v -- an ion of volume v at the same volume fraction
+// carries 1/v MORE charge than a size-b ion, visibly shortening the
+// Debye length. Electroneutrality uses the per-b^3 charge
+// (charge_per_seg / Q). Validated (tests/varsize_anchors.py, section 7):
+// electroneutral bulk exact, Legendre F = GP + sum n mu.
+lat : NN : n_layers : 50
+lat : NN : geometry : planar
+lat : NN : lowerbound : surface
+lat : NN : bondlength : 3e-10
+
+mon : S : freedom : frozen
+mon : S : frozen_range : lowerbound
+mon : P : freedom : free
+mon : P : valence : -0.5
+mon : P : chi_S : -1.0
+mon : Na : freedom : free
+mon : Na : valence : 1
+mon : Na : seg_size : 0.6
+mon : Cl : freedom : free
+mon : Cl : valence : -1
+mon : Cl : seg_size : 0.6
+mon : W : freedom : free
+
+mol : pe : composition : (P)30
+mol : pe : freedom : restricted
+mol : pe : theta : 1.2
+
+mol : salt : composition : (Na)1
+mol : salt : phibulk : 0.01
+mol : salt : freedom : free
+
+mol : neut : composition : (Cl)1
+mol : neut : freedom : neutralizer
+
+mol : W : composition : (W)1
+mol : W : freedom : solvent
+
+newton : n : tolerance : 1e-9
+
+output : kal : append : false
+kal : mol : pe : theta
+kal : mol : pe : mu
+kal : mol : salt : theta
+kal : mol : salt : n
+kal : mol : neut : phibulk
+kal : sys : NN : free_energy
+kal : sys : NN : grand_potential
+
+output : pro : append : false
+pro : mol : pe : phi
+pro : sys : NN : psi
+
+start

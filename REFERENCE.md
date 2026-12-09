@@ -193,7 +193,11 @@ cold. Large cells converge more easily from below: if a cold start of a
 big box stalls (e.g. a large sphere around a long charged chain at low
 salt), run the `n_layers` ladder from the smallest cell up, so each step
 starts from the remapped previous solution. From the third scan step a
-secant extrapolation predicts the next step. These only shape the initial guess and cannot change what a converged
+secant extrapolation predicts the next step; where the profiles respond
+nonlinearly to the scanned parameter (an interface moving through the
+lattice, a stiff charged ladder) the predicted guess can be worse than the
+previous solution itself and cost several times the iterations, and
+`var : ... : extrapolate : false` switches it off for that scan. These only shape the initial guess and cannot change what a converged
 solution satisfies — but where several solutions exist (a symmetry-broken slab
 vs the uniform root) the seed picks the branch. For self-assembling structures
 an analytic starting field helps:
@@ -520,8 +524,9 @@ mon : NAME : param : value
 
 `NAME` is the segment name used in compositions and `chi` cross-references.
 Parameters are read with override (last-wins) semantics; only `freedom`, the
-electrostatic and range parameters below, plus any `chi_*` interactions are
-interpreted at the `mon` level. Segment output properties (`phi`, `u`, moments,
+electrostatic and range parameters below, `seg_size` (see Variable segment
+size under `mol`), plus any `chi_*` interactions are interpreted at the `mon`
+level. Segment output properties (`phi`, `u`, moments,
 …) are requested via `kal`/`pro` output lines, not set here.
 
 ### Freedom
@@ -650,6 +655,7 @@ state explicitly, and states inherit their parent mon's χ unless overridden.
 | `valence` | real (units of e) | `0` | fixed charge per segment |
 | `epsilon` | real | `80` | relative permittivity of this segment (water-like default) |
 | `e.psi0/kT` | real | — | fixed dimensionless surface potential (electrode); requires `freedom : frozen` |
+| `seg_size` | `l`, `b`, or real > 0 | `b` | segment LINEAR size in units of the bond length b: `b` = 1 (classic), `l` = 1/fjc (the refined grit size), a number = any linear size. Stored as the volume v = s³. The valence is per particle, so the charge density seen by Poisson is valence·φ/v; the Born term scales with v. Single-segment molecules and mixed-size LINEAR chains (planar, hexagonal; see Variable segment size under `mol`) |
 
 - **Bulk electroneutrality.** With a `neutralizer` (one molecule with
   `freedom : neutralizer`) its bulk fraction is set by electroneutrality at
@@ -741,9 +747,12 @@ an unknown monomer raises `mol <name>: unknown mon '<mon>'`.
 | `composition` | architecture string (see below) | — (required) | chain sequence/topology |
 | `freedom` | `free`, `restricted`, `solvent`, `neutralizer` | — (required) | how the amount is fixed (see below) |
 | `phibulk` | real in [0, 1] | — (required for `free`) | bulk volume fraction (used by `free`) |
-| `theta` | real ≥ 0 | `n * N` (`restricted` needs `theta` or `n`) | total amount ∑<sub>z</sub>L(z)φ(z) (used by `restricted`) |
-| `n` | real ≥ 0 | `0.0` | number of chains; only sets the `theta` default (`theta = n·N`) |
+| `theta` | real ≥ 0 | `n * Q` (`restricted` needs `theta` or `n`) | total amount ∑<sub>z</sub>L(z)φ(z) (used by `restricted`) |
+| `n` | real ≥ 0 | `0.0` | number of chains; only sets the `theta` default (`theta = n·Q`, Q the molecular volume: the segment count N for unsized monodisperse chains, the summed `seg_size` volumes for sized ones, the realized M<sub>n</sub> for polydisperse ones) |
 | `ring` | `true`/`false` | `false` | ring topology — **raises** `NotImplementedError` if true |
+| `dispersity` | real ≥ 1 | `1.0` | one-pass polydispersity PDI = M<sub>w</sub>/M<sub>n</sub> of the largest block (see Polydispersity below) |
+| `distribution` | `schulz_zimm`, `lognormal`, `normal`/`gaussian`, `poisson`, `flory` | `schulz_zimm` | the length-distribution family (see Polydispersity below); `poisson`/`flory` have a determined PDI and make the chain polydisperse by the keyword alone |
+| `tail_tolerance` | real in (0, 1) | — (window 6·M<sub>n</sub>+60) | size the length window so at most this fraction of the distributed block's WEIGHT lies beyond it (e.g. `1e-8`); for fat tails (PDI → 2), see Polydispersity below |
 
 `N` is the total number of segments in the chain (the sum over the composition).
 Whitespace inside a composition is ignored, and the `#X#` alias mechanism is
@@ -754,7 +763,7 @@ expanded before parsing (e.g. `composition : (X)1(A)#N#(G)1`).
 | freedom | amount fixed by | notes |
 |---|---|---|
 | `free` | `phibulk` | bulk-equilibrium chain; density normalised so far-field φ = `phibulk` |
-| `restricted` | `theta` (or `n`) | fixed total amount in the box; required for grafted/pinned chains |
+| `restricted` | `theta` (or `n`) | fixed total amount in the box; required for grafted/pinned chains. A restricted molecule without a pin floats and carries an implied bulk θ/GN (polydisperse: Σθ<sub>n</sub>/GN<sub>n</sub> per length) |
 | `solvent` | (computed) | fills the remaining volume: φbulk<sub>solvent</sub> = 1 − ∑(others). **Exactly one** required, else `ValueError`. |
 | `neutralizer` | (computed) | bulk fraction set by electroneutrality; **requires a charged system** and there may be **at most one** |
 
@@ -842,6 +851,242 @@ supported (supported generators: @dend, @comb)`.
 
 **Ring molecules** (`mol : X : ring : true`) change the propagator topology and
 are **not supported** in PySFBox (raises) — use the C++ Namics.
+
+### Polydispersity — `dispersity` / `distribution`
+
+`mol : <name> : dispersity : <PDI>` (PDI = M<sub>w</sub>/M<sub>n</sub> > 1)
+distributes the length of the **largest block** and solves the whole length
+distribution in ONE forward + ONE backward pass (cost independent of the
+distribution width; it scales with the longest retained chain).
+`dispersity : 1.0` (default) is the ordinary monodisperse path, bit-for-bit
+unchanged. Validated against component-by-component enumeration (one
+monodisperse molecule per chain length) to ~1e-13 for a grafted brush and
+~1e-15 for free and floating chains, and for a grafted brush against the
+compiled Namics with the lengths enumerated as separate `mol` blocks.
+Polydispersity is a PySFBox extension (Namics has no `dispersity`).
+
+```
+mol : brush : composition : (X)1(A)50
+mol : brush : freedom : restricted
+mol : brush : theta : 5
+mol : brush : dispersity : 1.5
+```
+
+**Distribution family.** `mol : <name> : distribution : <kind>` selects the
+number distribution; the default `schulz_zimm` applies whenever only
+`dispersity` is given.
+
+| kind | parameters | notes |
+|---|---|---|
+| `schulz_zimm` (aliases `sz`, `schulz-zimm`) | M<sub>n</sub> + `dispersity` | the default; gamma parametrization, exact in both moments before integer discretization |
+| `lognormal` (`log-normal`) | M<sub>n</sub> + `dispersity` | σ² = ln PDI; exact before integer truncation; HEAVIER tail than SZ at equal PDI, so the window-clip warning fires sooner |
+| `normal` (`gaussian`) | M<sub>n</sub> + `dispersity` | truncated Gaussian, σ = M<sub>n</sub>·√(PDI−1), cut at n ≥ 1 and renormalised — the cut shifts the realized moments up (reported in kal `Mn`/`Mw`/`PDI`) |
+| `poisson` | M<sub>n</sub> only | living/anionic polymerization; the PDI is DETERMINED (≈ 1 + 1/M<sub>n</sub>) — a declared `dispersity` is warned about and ignored |
+| `flory` | M<sub>n</sub> only | most-probable/step-growth, PDI → 2 (the SZ k = 1 member); a declared `dispersity` is warned about and ignored |
+
+`poisson` and `flory` are defined by their mean alone, so on a support that
+starts above length 1 they keep the declared M<sub>n</sub>: a polydisperse
+chain with no prefix (`(A)10`, `(A)10(X)1`) distributes block lengths ≥ 2
+(one segment seeds the propagation), and the distribution is generated on
+n − 1 ≥ 1 with mean M<sub>n</sub> − 1 and shifted up. So `(A)10`,
+`(A)10(X)1` and `(X)1(A)10` realize the same block M<sub>n</sub> 10. The PDI
+on lengths ≥ 2 is then smaller than the documented one (flory (A)10: 1.72
+instead of 1.90), and the moment note below says so. The kinds with a
+`dispersity` keep the cut + renormalisation on lengths ≥ 2 (a shift cannot
+meet both declared moments): Schulz–Zimm (A)5 at PDI 1.5 realizes block
+M<sub>n</sub> 5.56 and PDI 1.37, reported by the note.
+
+The declared block length is the distribution's **number average
+M<sub>n</sub>**, and `dispersity` its M<sub>w</sub>/M<sub>n</sub>. On whole
+block lengths the realized moments differ from the continuous values by the
+discretization, which matters only near PDI 2: at PDI 1.98 and block
+M<sub>n</sub> 50 the unclipped distribution has PDI 1.962 and M<sub>n</sub>
+50.46. A `note:` reports any such shift above 0.1 % that is not the
+window's (also the n ≥ 1 cut of a broad `normal`), for every kind and in
+M<sub>n</sub> as well as in the PDI.
+
+**Support window / clipping.** The distribution is evaluated on block
+lengths 1 … **6·M<sub>n</sub> + 60** only (then lengths below 1e-7 × max f
+are pruned): the propagation cost scales with the longest retained chain,
+so the window is an accuracy-vs-cost dial. For PDI ≤ ~1.5 the clipped tail
+is ~e⁻¹² of the mass. For **fat distributions (PDI → 2)** the tail beyond
+6·M<sub>n</sub> still carries disproportionate *weight*, so a declared PDI
+2.0 **realizes ~1.95** at block M<sub>n</sub> 50. A runtime warning fires
+for every kind when the realized PDI falls more than 0.1 % below the kind's
+own unclipped PDI, and the kal `Mn`/`Mw`/`PDI` columns plus the `.dist` file
+always report the distribution *actually used*. For the full tail set
+`mol : X : tail_tolerance : 1e-8`: the window is then sized so that at most
+that fraction of the distributed block's weight Σ m f(m) lies beyond it, and
+the 1e-7 support prune is skipped (Schulz–Zimm PDI 2 needs 21.5·M<sub>n</sub>
+at 1e-8; regression `tests/poly_tail_tolerance.in`). The PDI applies to the
+*distributed block*; with a fixed prefix attached the whole chain's
+M<sub>w</sub>/M<sub>n</sub> is slightly smaller than declared. The reported
+`N` is the realized number-average length.
+
+**Modes and limits** (each unsupported case raises `NotImplementedError`):
+
+- **Grafted restricted** — a pinned graft block before the distributed
+  block, e.g. `(X)1(A)N` with X `pinned`; θ fixes the amount (σ = θ/M<sub>n</sub>
+  chains per site). Several grafted populations, each with its own
+  distribution, may share the surface (one `mol` block each).
+- **Floating restricted (θ-specified)** — a restricted polydisperse
+  molecule without a pin: the total amount θ is specified (canonical
+  ensemble — micelles, canonical adsorption) and the reservoir follows: the
+  implied bulk is the per-length sum φ<sub>b</sub> = Σ<sub>n</sub>
+  θ<sub>n</sub>/GN<sub>n</sub>, evaluated from the same one-pass stem as the
+  density. The kal `phibulk` column reports it, and the bulk species
+  references use the field-dependent bulk composition (short chains enrich
+  in the reservoir of an adsorbing system), also for the bulk charge of a
+  charged floating chain. Regressions `tests/poly_floating.in`,
+  `tests/poly_floating_charged.in`; it also works as a `delta_molecules`
+  member (`tests/delta_poly.in`; `phi_ratio : critical_ratio` raises for a
+  polydisperse delta molecule — declare the ratio as a number).
+- **Free** — the bulk is an equilibrium mixture with chain number density
+  c = φ<sub>b</sub>/M<sub>n</sub>; `phibulk` declares the BULK distribution
+  (regression `tests/poly_free.in`). Other freedoms raise.
+- A polydisperse **homopolymer** (`(A)100`, no prefix) works free and
+  floating restricted: the declared distribution applies to the whole
+  block. A block + single tail without a prefix, `(A)50(X)1`, is the same
+  molecule as `(X)1(A)50`. A distributed block of length 1 at the chain
+  start raises.
+- The distributed block is the **largest block**; any prefix before it is
+  fixed, and at most **one** terminal segment may follow it (e.g. a
+  distinct end group, `(X)1(A)20(end)1`; a multi-segment tail raises).
+- Not supported on **branched** molecules, and only on 1-gradient lattices
+  (`gradients : 2`/`3` raise).
+
+**SYSTEM vs BULK distributions.** A polydisperse molecule has two length
+distributions: what is **in the system** (θ<sub>n</sub> = ΣLφ<sub>n</sub>)
+and what is **in the bulk/reservoir** (φ<sub>b,n</sub>). The input declares
+ONE side — `restricted` the system side, `free` the bulk side — and
+fractionation makes the other differ: an adsorbing system enriches in long
+chains, while at χ = 0 a wall still *entropically depletes* long chains.
+The other side follows from the per-length partition functions
+GN<sub>n</sub> of the same forward stem: θ<sub>n</sub> =
+c·f(n)·n·GN<sub>n</sub> (free) and φ<sub>b,n</sub> =
+θ<sub>n</sub>/GN<sub>n</sub> (restricted). For a **grafted** restricted
+molecule (kal `phibulk` 0) the bulk columns give the length distribution of
+the reservoir that would be in exchange equilibrium with the brush through
+a length-independent anchoring free energy (a stretched brush rejects long
+chains, so that reservoir is enriched in them); only the normalised
+distribution is defined there. Outputs: kal `Mn_sys`/`Mw_sys`/`PDI_sys` and
+`Mn_bulk`/`Mw_bulk`/`PDI_bulk` (plain `Mn`/`Mw`/`Mz`/`PDI` are the
+DECLARED-side realized moments), the `.dist` columns
+`f_sys w_sys f_bulk w_bulk`, and the per-length profiles
+`pro : mol : X : phi-<n>`.
+
+**Thermodynamics.** Each chain length is its own restricted species, so the
+translational free energy is Σ<sub>n</sub> n<sub>n</sub>
+ln(θ<sub>n</sub>/GN<sub>n</sub>) and the molecule's `mu` is the number
+average of the per-length μ<sub>n</sub>. Both come from one exact effective
+partition function, which the kal column `GN` reports for restricted
+polydisperse molecules (F = Ω + Σnμ holds to ~1e-8, dF/dn = μ to the
+finite-difference accuracy, and F, Ω and μ match the explicit per-length
+enumeration to ~1e-7; `tests/poly_thermo_identities.py`). The χ terms
+of `mu` and the intramolecular χ reference of F use the REALIZED composition
+(the number average of each type's count over the length distribution, and
+for the quadratic term the average of c<sub>j</sub>c<sub>k</sub>/n; guard
+`tests/poly_mu_composition.in`). The translational term of the Ω density
+is booked per chain length, −Σ<sub>n</sub> (φ<sub>n</sub>(z) −
+φ<sub>b,n</sub>)/n, so `grand_potential_density` (and `Laplace_pressure`,
+which reads it) is right site by site where the local length distribution
+differs from the sample's (two-phase boxes, stratified brushes;
+`tests/poly_twophase_coex.in`, `tests/poly_omega_density.py`). Known gap: a
+**free** polydisperse molecule uses the placeholder `GN` = 1 (each length is
+its own species at its own bulk density, so no single number makes F and μ
+exact). The columns built on it print NiN with a one-time note: `mol : X :
+mu` (`Mu`, `MU`, `mu-…`), `mol : X : n` and `mol : X : GN` of that
+molecule, and, whenever such a molecule is in the system, `sys :
+free_energy` (`free_energy(po)`) and the `pro : sys : free_energy_density`
+profile; searches on those targets raise. `grand_potential`, θ, profiles
+and the μ of every other molecule are exact. For exact F and μ declare the
+molecule restricted.
+
+Anchors: `tests/poly_free_anchors.py` (free chains, the generators, the
+window warning), `tests/poly_floating_anchors.py` (floating restricted,
+incl. a charged per-length enumeration and the free/restricted duality),
+`tests/poly_thermo_identities.py`, `tests/poly_omega_density.py`.
+
+### Variable segment size — `seg_size`
+
+`mon : X : seg_size : l | b | <real>` gives a segment a volume different
+from the classic b³. `b` = 1 (default, classic); `l` = linear size b/fjc
+(the refined grit); a number = any linear size s in b units. Internally the
+segment carries the **volume v = s³**; a particle couples to the packing
+and Born fields in proportion to v (its Boltzmann weight is `exp(−v·w)`, w
+the field per unit volume), to the electrostatic potential in proportion
+to its charge, and is **counted** by volume everywhere (molecule number
+n = θ/Q with Q the summed segment volumes, chemical potential, the ideal
+term of Ω). The charge density seen by Poisson is Σ z·φ/v (z the valence)
+— a small ion at the same volume fraction carries proportionally more
+charge. A `seg_size` on a frozen segment is ignored with a warning (a wall
+has no translational thermodynamics).
+
+Supported for **single-segment molecules** (solvent, ions, monomeric
+displacers) on every lattice and geometry, and for **mixed-size LINEAR
+chains**: a bond between linear sizes s_a and s_b has span
+m = (s_a+s_b)/2·fjc refined layers, and each bond uses the
+uniform-projection stencil at its own span (overlap of each refined cell
+with [−m, m], fractional end cells, weights summing to 1; the classic
+refined-FJC weights are the m = fjc member, the hexagonal stencil the
+m = 1 member). Mixed chains therefore require `gradients : 1`,
+`geometry : planar`, `lattice_type : hexagonal`, and every bond span
+within [1, fjc]: a bond of two small segments needs a fine enough
+`FJC_choices` to be resolved (the error names the value needed), and chain
+segments larger than `b` (span above fjc) raise. Branched and polydisperse
+molecules with mixed segment sizes raise `NotImplementedError` (a
+polydisperse chain in a sized solvent is fine: the sizes belong to other
+molecules).
+
+Conventions to mind:
+
+- **χ is per b³ of contact volume**: a size-v particle with `chi_X : c`
+  contributes v·c per particle. Rescale per-molecule tabulations: the
+  Flory χ per solvent molecule (the quantity from Hansen parameters with
+  the solvent's molar volume) is χ' = v·χ, so χ' = ½ (`chi_X : 0.5/v`) is
+  the θ condition of a solvent of volume v. For two monomeric species of
+  volumes v_A and v_B the critical point is
+  χ_c = ½(1/√v_A + 1/√v_B)² per site.
+- `mol : X : n` counts molecules; the amount is θ = n·Q.
+- The thermodynamics is the sized Flory–Huggins generalisation:
+  βμ = ln φ + 1 − Q·Σ_j φ_j/Q_j + Q·(χ terms with volume fractions).
+- The solver iterates the per-molecule field v·w and scales the residual
+  rows by v, which keeps the equations well conditioned when a small
+  solvent's per-site χ is large; the converged state does not depend on
+  this choice.
+- **Solver.** A collapsed brush in a small poor solvent has
+  polymer→solvent Jacobian entries of order χ'/v = 10–50 and the
+  default pseudohessian stalls on it. The cascade then runs a dense
+  finite-difference Newton automatically (the sized-system rescue, see
+  the solver cascade under `newton`). For ramps and scans of this class
+  (sized solvents, size or composition ladders) use
+  `newton : <name> : method : jfnk-warm` with
+  `newton : <name> : jfnk_precond : local`, and
+  `var : ... : extrapolate : false` on scans. When the JFNK stage stalls
+  on a sized system without the preconditioner, a note (once per start)
+  suggests it, and an unconverged sized solve names it in its error.
+  Regressions `tests/varsize_collapsed_brush.in`,
+  `tests/jfnk_precond_local.in`.
+- Two-phase interfaces on a coarse lattice carry the
+  **interface-pinning artifact** (also at v = 1 and in Namics): sharp
+  interfaces shift the apparent coexistence; mild quenches and refined
+  lattices (`FJC_choices`) reduce it.
+
+Validated (`tests/varsize_anchors.py`): v = 1 bit-identical; uniform ideal
+μ equal to the sized-FH closed form at machine precision (v = 8 and 1/8);
+dF/dθ equal to the exchange potential μ_i/Q_i − μ_s/Q_s; the Legendre
+closure F = Ω + Σ nμ (neutral and with sized ions); a v = 8 / v = 1
+monomer pair demixes onto the hand-solved sized-FH **binodal** (3e-6),
+with the size-shifted critical point; for mixed chains an independent
+brute-force propagator (dense stencil matrices) reproduces G_N and the full
+φ profile, the ideal chain gives G_N = V and the sized-FH μ in 0
+iterations, and FJC 5 vs 9 agree on θ_exc within 3e-3. Regressions
+`tests/varsize_displacer.in` (small neutral displacer vs an adsorbing
+polymer), `tests/varsize_ions.in` (polyelectrolyte with small salt ions),
+`tests/varsize_edl_fjc.in` (`l` ions in a double layer at
+`FJC_choices : 5`), `tests/varsize_chain.in` / `varsize_chain_uniform.in`
+(mixed-size chains), `tests/varsize_poly_brush.in` (two grafted
+populations, one Schulz–Zimm, in a binary sized solvent).
 
 ### See also
 
@@ -989,6 +1234,12 @@ consequences you must respect:
   `log10 D` once for each dissolved ion the equilibrium nets out: a monoprotic
   acid `AH + H2O = A⁻ + H3O⁺` uses `pK_lattice = pKa_molar + log10 D`; water
   autoionization `2 H2O = H3O⁺ + OH⁻` uses `pKw_lattice = pKw_molar + 2·log10 D`.
+- **Sized water.** These formulas assume the water mon occupies one site
+  (`seg_size` 1, the default). A water mon of volume `v_W` holds `1/v_W` molecules
+  per site, so every `D` above becomes `D/v_W`: `pH_molar = −log10(alphabulk_H3O)
+  − log10 D + log10 v_W`, `pK_lattice = pKa_molar + log10 D − log10 v_W`,
+  `pKw_lattice = pKw_molar + 2·(log10 D − log10 v_W)`. (At `v_W = 0.125` the
+  unsized recipe for pH 3 gives a true pH of 2.1.)
 
 Worked, bondlength 3 Å (`D ≈ 61.5 M`, `log10 D ≈ 1.79`):
 
@@ -1097,9 +1348,9 @@ sys : NN : initial_guess : polymer_adsorption
 | `constraint` | `delta` | (off) | pin an interface — see the delta-constraint subsection below |
 | `delta_range` | `(z)` or `(z1);(z2);...` | — | the pinned site(s), required with `constraint : delta` |
 | `delta_molecules` | `A;B` | — | the two molecules whose local density difference is pinned; A is the first name |
-| `phi_ratio` | positive real or `critical_ratio` | — | sets the pinned difference φ_A − φ_B = (r−1)/(r+1); this equals the ratio φ_A/φ_B = r only where φ_A + φ_B = 1; to pin an existing (unconstrained) state, declare r = (1+d)/(1−d) with d = φ_A − φ_B read from the unconstrained profiles; `critical_ratio` = √(N_B/N_A), the Flory–Huggins critical composition φ_A/φ_B of the pair (Namics uses √(N_A/N_B), the inverse — deliberate deviation since 7 Oct 2026) |
+| `phi_ratio` | positive real or `critical_ratio` | — | sets the pinned difference φ_A − φ_B = (r−1)/(r+1); this equals the ratio φ_A/φ_B = r only where φ_A + φ_B = 1; to pin an existing (unconstrained) state, declare r = (1+d)/(1−d) with d = φ_A − φ_B read from the unconstrained profiles; `critical_ratio` = √(Q_B/Q_A) (Q the molecular volume, = N for unit-size segments), the Flory–Huggins critical composition φ_A/φ_B of the pair (Namics uses √(N_A/N_B), the inverse — deliberate deviation since 7 Oct 2026) |
 | `delta_range_units` | `bondlength` / `gritsize` | — | required at `FJC_choices > 3`: `delta_range` in layers (×fjc) or refined sub-layers. A bondlength layer n pins the outermost of its fjc sub-layers — refined site `fjc−1+n·fjc`, which is `.pro` coordinate x = n − 1/(2·fjc) (fjc = 1: the familiar n − 0.5) |
-| `X` | `F-mol1-mol2-...-(s_i,s_j,n)-...` or `?` | — | the Namics characteristic function, printed by `kal : sys : NN : X`: X = F − Σ<sub>listed</sub> n<sub>i</sub>μ<sub>i</sub> − Σ n·θ<sub>s_i</sub>·μ<sub>s_j</sub>. A bare molecule name subtracts that molecule's n·μ (repeats allowed); `(s_i,s_j,n)` subtracts n × the amount θ of state s_i (summed over all sites and molecules) × the chemical potential `mu-<s_j>` of state s_j, which must be a state of exactly ONE monomeric molecule. Whitespace is free. The first item must be `F`; `X : ?` prints the help and stops, like every malformed entry (a `ValueError` naming the entry, raised before the solve). Typical use: `F-water-Na-Cl` = Ω + Σ μ n over the molecules NOT listed, i.e. the potential canonical in a grafted/pinned/surface-group molecule and grand in every mobile one. Deviations from Namics, all deliberate: a state μ without a single monomeric host raises (Namics prints a warning, uses μ = 0, and reuses the previous entry's μ for later misses); `mu-<state>` is computed fresh (inside a var scan Namics accumulates it, so its X with a state entry is wrong from the second row); `X : F` prints F (Namics prints nothing). Oracle-validated to 2e-11 (`tests/namics_X.in`) |
+| `X` | `F-mol1-mol2-...-(s_i,s_j,n)-...` or `?` | — | the Namics characteristic function, printed by `kal : sys : NN : X`: X = F − Σ<sub>listed</sub> n<sub>i</sub>μ<sub>i</sub> − Σ n·(θ<sub>s_i</sub>/v<sub>i</sub>)·μ<sub>s_j</sub>. A bare molecule name subtracts that molecule's n·μ (repeats allowed); `(s_i,s_j,n)` subtracts n × the number of s_i units θ<sub>s_i</sub>/v<sub>i</sub> (θ<sub>s_i</sub> the volume amount of state s_i summed over all sites and molecules, v<sub>i</sub> the `seg_size` volume of the segment carrying it; for unit segments, as in Namics, the number equals θ<sub>s_i</sub>) × the chemical potential `mu-<s_j>` of state s_j, which must be a state of exactly ONE monomeric molecule. Whitespace is free. The first item must be `F`; `X : ?` prints the help and stops, like every malformed entry (a `ValueError` naming the entry, raised before the solve). Typical use: `F-water-Na-Cl` = Ω + Σ μ n over the molecules NOT listed, i.e. the potential canonical in a grafted/pinned/surface-group molecule and grand in every mobile one. Deviations from Namics, all deliberate: a state μ without a single monomeric host raises (Namics prints a warning, uses μ = 0, and reuses the previous entry's μ for later misses); `mu-<state>` is computed fresh (inside a var scan Namics accumulates it, so its X with a state entry is wrong from the second row); `X : F` prints F (Namics prints nothing). Oracle-validated to 2e-11 (`tests/namics_X.in`) |
 | `compute_kJ0` | anything | — | **refused** (`NotImplementedError`): Namics' `kJ0`/`kbar` columns are the bare first/second moments of the planar grand-potential density (taken about z = 0, a Namics bug), not the Helfrich constants kappa·J0 and kbar of a self-consistent film — they miss the chain-end, bulk-jump and χ site-average contributions. Remove the line. The Helfrich constants follow from curved ladders (fit the grand potential of cylinders and spheres against 1/R); the PySFBox development version also computes them from one flat film |
 
 **`initial_guess`.** Applied only to the first calculation of a run (exactly
@@ -1172,12 +1423,22 @@ newton : NN : deltamax : 0.1
 
 | param | values | default | meaning |
 |---|---|---|---|
-| `tolerance` | float | `1e-7` | convergence threshold on the residual (the pseudohessian stage tests Namics' scaled norm; the fallback stages test `max|g|` directly) |
-| `iterationlimit` | int | `1000` | per-stage iteration budget |
-| `deltamax` | float | `0.1` | trust-region cap: max change in any potential per Newton step |
-| `m` | int | `8` | Anderson history depth (used by the Anderson fallback / `DIIS`/`Picard`/`LBFGS`) |
+| `tolerance` | float > 0 | `1e-7` | convergence threshold on the residual (the pseudohessian stage tests Namics' scaled norm; the fallback stages test `max|g|` directly) |
+| `iterationlimit` | whole number ≥ 0 | `1000` | per-stage iteration budget |
+| `deltamax` | float > 0 | `0.1` | trust-region cap: max change in any potential per Newton step |
+| `m` | whole number ≥ 0 | `8` | Anderson history depth (used by the Anderson fallback / `DIIS`/`Picard`/`LBFGS`) |
 | `method` | see table | `pseudohessian` | primary solver (see below) |
 | `engine` | see table | `numpy` | residual/kernel backend |
+| `jfnk_maxit` | whole number ≥ 1 | `max(60, iterationlimit/20)` | Newton-step budget of the JFNK stage (`method : jfnk` / `jfnk-warm`), decoupled from `iterationlimit`. Use it to CAP a stage you know is doomed (a cold multi-solution start where the root finder has no traction burns its whole budget before the cascade takes over). There is no default cap: on a stiff nucleation start the JFNK stage can be the one that converges the problem and need a few hundred steps |
+| `jfnk_precond` | `local` | (none) | right preconditioner for the Krylov solves of the JFNK stage: the per-site species-block Jacobian (each species responds locally, dφ/du = −vφ; one S×S solve per site, rebuilt every Newton step), with a 10× tighter Krylov forcing term (0.01). Changes the solver path, never the root. Built for **sized solvents** (`seg_size`), whose per-site couplings χ'/v are large and local: on a collapsed brush in two v = 0.074 solvents it cut GMRES from 200–550 to ~18 matvecs per Newton step and turned a stalling 231-start ramp workflow into a 2-minute run. With it, use `var : ... : extrapolate : false` on composition scans of this class. Regression `tests/jfnk_precond_local.in`. Opt-in by design: when the JFNK stage stalls on a sized system without it, a once-per-start note suggests it, and an unconverged sized solve names it in its error. Another value raises |
+| `krylov_tol` | float in (0, 1) | `0.1` (`0.01` with `jfnk_precond : local`) | forcing term of the JFNK stage: each Newton step's GMRES solve stops when its residual has fallen by this factor. A looser value buys cheaper Newton steps on a different Newton path; convergence is still certified on the same `max|g|`. Measured on one class (a charged spherical warm ladder, ~10k unknowns): `0.5` ran 2.3× faster; elsewhere it was slower (a benign 1-D brush ladder 0.87×, cold 2-D/3-D brushes 0.7–0.8×), and on a COLD multi-solution start a different Newton path can land on another root, so use it on warm continuation (`jfnk-warm`) and check one state against the default. A value that no JFNK stage used prints one note per input file (none on the cold first solve of `jfnk-warm`, which runs the pseudohessian by design). Regression `tests/jfnk_krylov_opts.in` |
+| `krylov_restart` | whole number ≥ 10 | `min(150, max(30, n_var/100))` | GMRES restart length (the cap on Krylov vectors per cycle) of the JFNK stage. Too short a restart wastes matvecs across restart cycles on ill-conditioned steps; the basis is allocated as used, so a large value costs memory only where GMRES needs it. Same note rule as `krylov_tol` |
+
+A value outside the range in the second column (`tolerance` or `deltamax`
+≤ 0, a negative or fractional `iterationlimit` or `m`, `jfnk_maxit` < 1,
+`krylov_tol` outside (0, 1), `krylov_restart` < 10) raises a `ValueError`
+naming the key. An unparseable value still falls back to the default with a
+warning, like Namics.
 
 Unknown `method` values do **not** raise: a note is printed and
 PySFBox falls back to the default cascade. This keeps
@@ -1194,6 +1455,9 @@ silently.
 | `pseudohessian` | pseudohessian quasi-Newton (primary) | **default**; licensed translation of Namics `sfnewton.cpp` (Scheutjens variable-metric), Namics-like iteration counts |
 | `hessian` | full Hessian every iteration | Namics full-Hessian mode; faithful but usually slower (the trust region, not Hessian quality, limits stiff cases) |
 | `DIIS`, `Picard`, `LBFGS` | Anderson-accelerated Picard | Namics alternative methods all map onto PySFBox's Anderson mixing (type II) |
+| `newton` (`dense-newton`, `fd-newton`) | dense finite-difference-Jacobian Newton | PySFBox extension (`densenewton.py`, pure NumPy): a damped-Picard warmup, then SVD Levenberg–Marquardt Newton steps with a damping ladder and a line search, on a Jacobian assembled by finite differences (n_var + 1 residual evaluations per Jacobian, Broyden updates near the root; at most 300 Newton steps after a warmup of up to max(3000, `iterationlimit`) steps). Capped at 3000 variables: above that it is skipped with a note (once per input file) and the default cascade runs. A root finder (no branch-following); a stall falls through to the cascade. Also the cascade's automatic rescue stage for **sized** systems (see below) |
+| `jfnk` (`newton-krylov`) | matrix-free Newton-Krylov | PySFBox extension (`newtonkrylov.py`, pure NumPy): each Newton step solves J δ = −g with restarted GMRES on finite-difference Jacobian-vector products, with a backtracking line search; superlinear and often far faster on **stiff single-solution** problems, at any problem size. **Opt-in**: a root finder, so it does **not** branch-follow; do not use it for multi-solution continuation scans. The default cascade remains the fallback. Regression `tests/jfnk_brush.in` |
+| `jfnk-warm` | JFNK on warm continuation solves only | PySFBox extension: JFNK as the primary when the solve is a **warm continuation** (later `start`s, scan steps, search probes); cold/first solves keep the branch-following pseudohessian. The safe variant for staged workflows: measured 21–70 Newton steps where the pseudohessian ground 24–27k iterations on a stiff charged ladder, states identical. Still opt-in (a large jolt between starts can leave the basin). Once a ladder is on JFNK, keep it on JFNK (switching back mid-ladder measured 2.4× slower). Where the residual itself is the dominant cost (deep branched trees at moderate iteration counts) keep the default cascade: each JFNK Newton step costs 10–30 residual evaluations. Regression `tests/jfnk_warm_ladder.in` |
 
 #### `engine`
 
@@ -1205,22 +1469,36 @@ silently.
 
 `newton` values feed `System.solve`, which tries stages in order and keeps the
 best iterate; a propagator death (`FloatingPointError`) in one stage falls
-through to the next:
+through to the next. The opt-in primaries run first: the dense Newton of
+`method : newton`, or JFNK (`method : jfnk`, and `jfnk-warm` on warm
+solves); a stall falls through to the stages below.
 
 0. **Pseudohessian primary** from the guess, budget `iterationlimit` — for
-   small problems (`n_var <= 4000`) and default methods.
+   small problems (`n_var <= 4000`) and default methods (also after a
+   stalled JFNK primary).
+
+   **0a. Sized-system rescue**: when the system has a `seg_size` ≠ 1 segment
+   and nothing has converged yet, the dense Newton of `method : newton` runs
+   from the original guess (the pseudohessian's stall iterate as a second
+   start, taken only when its residual is ten times smaller), for
+   `n_var <= 3000`. Not repeated after an explicit `method : newton`.
 
 1. **Anderson** (type II, with a 200-iteration damped-Picard warmup on cold
    starts; adaptive Tikhonov regularisation) — the fallback, the primary for
-   non-default `method` values, and the primary for large problems (`n_var >
-   4000`) in the public tree.
+   `DIIS`/`Picard`/`LBFGS`, and the primary of the default cascade for large
+   problems (`n_var > 4000`; `method : jfnk` runs the matrix-free
+   Newton-Krylov at any size).
 2. **Extended-budget pseudohessian** restarted from the original guess with
    budget `max(iterationlimit, 3000)`, for `n_var <= 4000`.
 3. **One-shot full-Hessian anchor** (gated on `max|g| < 0.5` and
    `n_var <= 1000`).
+4. **Newton polish** of a near-converged stall (`max|g| < 1e-3`,
+   `n_var <= 1000`): up to 30 undamped Newton steps on the finite-difference
+   Jacobian, for soft modes such as a free-floating lamella's lattice-pinned
+   translation.
 
 Non-convergence raises `RuntimeError` with actionable advice ("try a smaller
-`deltamax`"); converging to a negative solvent bulk fraction also raises (the
+`deltamax`"; on a sized system also the solver settings above); converging to a negative solvent bulk fraction also raises (the
 restricted `theta` values exceed what an equilibrium box can hold), and so does
 a bulk that needs a negative neutralizer fraction.
 
@@ -1441,12 +1719,16 @@ Types: `int` → `%d`, `real` → `%.16e`, `string` → printed bare (like Namic
 | `state` | `valence` | real | state valence (charge) |
 | `mol` | `theta` | real | total amount Σ L·φ of the molecule |
 | `mol` | `theta_exc` | real | excess amount θ − (Σ L)·φ_bulk |
-| `mol` | `phibulk` | real | bulk volume fraction |
-| `mol` | `Mu`, `MU`, `mu` | real | chemical potential μ. An ABSENT molecule (free with `phibulk : 0`, restricted with θ = 0) prints `-inf` (ln 0), as in Namics; a present molecule whose ln G_N is not finite prints NiN with a note. The characteristic function `sys : X` skips an absent molecule's n·μ term (it is 0), and a `mu` search target refuses a probe on an absent molecule |
+| `mol` | `Mn`, `Mw`, `Mz` | real | **realized** whole-chain length moments — for a polydisperse molecule computed from the actual discrete distribution (truncation shows up; the fixed prefix is included), monodisperse: all = N. PySFBox extension |
+| `mol` | `PDI` | real | realized whole-chain M<sub>w</sub>/M<sub>n</sub> (slightly below the declared block `dispersity` when a fixed prefix exists). PySFBox extension |
+| `mol` | `Mn_sys`, `Mw_sys`, `PDI_sys` | real | realized moments of the SYSTEM length distribution of a polydisperse molecule (θ<sub>n</sub>; see SYSTEM vs BULK distributions); monodisperse: N. PySFBox extension |
+| `mol` | `Mn_bulk`, `Mw_bulk`, `PDI_bulk` | real | realized moments of the BULK (reservoir) length distribution (φ<sub>b,n</sub>); monodisperse: N. PySFBox extension |
+| `mol` | `phibulk` | real | bulk volume fraction (for a floating restricted molecule the implied bulk θ/GN, per length for a polydisperse one) |
+| `mol` | `Mu`, `MU`, `mu` | real | chemical potential μ (for a polydisperse molecule the number average of the per-length μ<sub>n</sub>; NiN with a note for a FREE polydisperse molecule, see Polydispersity). An ABSENT molecule (free with `phibulk : 0`, restricted with θ = 0) prints `-inf` (ln 0), as in Namics; a present molecule whose ln G_N is not finite prints NiN with a note. The characteristic function `sys : X` skips an absent molecule's n·μ term (it is 0), and a `mu` search target refuses a probe on an absent molecule |
 | `mol` | `mu-<state>` | real | per-state μ = μ + ln(α_bulk,state), for chain-length-1 molecules only |
-| `mol` | `n` | real | number of molecules θ/N |
-| `mol` | `N`, `chainlength` | int | chain length (segments) |
-| `mol` | `GN` | real | single-chain partition function G_N (exact up to the double range; `inf` with a warning beyond it — μ and θ use ln G_N and stay exact) |
+| `mol` | `n` | real | number of molecules θ/Q, Q the molecular volume (= N for unit-size segments; the summed segment volumes v = seg_size³ for a sized molecule; the realized M<sub>n</sub> for a polydisperse one; NiN with a note for a FREE polydisperse molecule, see Polydispersity) |
+| `mol` | `N`, `chainlength` | int | chain length (segments); for a polydisperse molecule the realized number-average length (a real) |
+| `mol` | `GN` | real | single-chain partition function G_N (exact up to the double range; `inf` with a warning beyond it — μ and θ use ln G_N and stay exact). For a restricted polydisperse molecule the exact effective G_N of the length mixture; NiN with a note for a FREE polydisperse molecule (see Polydispersity) |
 | `mol` | `phiMax` | real | max φ over the free interior sites (frozen sites excluded) |
 | `mol` | `phiMin` | real | min φ over the free interior sites (frozen sites excluded: a wall frozen on layer 1 no longer prints 0) |
 | `mol` | `phiM` | real | φ at the last interior layer (the bulk/reservoir side) — the Namics `phiM`, **not** the maximum |
@@ -1473,8 +1755,9 @@ Types: `int` → `%d`, `real` → `%.16e`, `string` → printed bare (like Namic
 | key | prop | meaning |
 |---|---|---|
 | `mol` | `phi` | volume-fraction profile of the molecule |
+| `mol` | `phi-<n>` | per-length profile of a **polydisperse** molecule: the density of the total-length-n chains alone (n as in the `.dist` file; one propagation in the converged field), summing to `phi` over the support. A length outside the realized distribution warns and writes zeros; on a monodisperse molecule the property is unknown (skipped with a warning). PySFBox extension |
 | `mon` | `phi` | volume-fraction profile of the monomer |
-| `mon` | `u` | self-consistent potential field u(z) of the monomer: the full exponent of its Boltzmann weight, `w + v·ψ − ε·EE` (w the per-site field the solver iterates, v the valence, EE the field energy), so a free monomer has φ = φ_b·exp(−u) |
+| `mon` | `u` | self-consistent potential field u(z) of the monomer: the full exponent of its Boltzmann weight, `v·w + z·ψ − v·ε·EE` (w the per-site field, v = `seg_size`³ the segment volume, z the valence, EE the field energy), so a free monomer has φ = φ_b·exp(−u) |
 | `mon` | `phi-<state>` | per-state density profile (parent-monomer output) |
 | `mon` | `alpha-<state>` | per-state degree-of-dissociation profile α(z) |
 | `mon` | `u-<state>` | per-state potential field, the full exponent as for `u` (matches Namics' `u-<state>`) |
@@ -1490,6 +1773,17 @@ surface-zero or mirror ghosts, with a frozen wall segment overriding its
 ghost to the wall density. The integrand densities (`free_energy_density`,
 `grand_potential_density`) keep zero ghosts, as Namics writes them, so the
 written column sums to F/Ω.
+
+**`.dist` output** (PySFBox extension): declare `output : dist : append :
+false` and request `dist : mol : <name> : f` to dump a polydisperse
+molecule's whole-chain length distribution to a `.dist` file, numbered like
+the `.pro` (`base.dist`, `base_<j>.dist`, ...). Columns per molecule: `N`,
+the declared-side number fraction `f(N)` and weight fraction
+`w(N) = N·f(N)/ΣN·f`, plus the realized system and bulk sides
+`f_sys w_sys f_bulk w_bulk` (see SYSTEM vs BULK distributions); rows span
+the support. The file's moments reproduce the kal `Mn`/`Mw` columns
+(regression `tests/poly_dist.in`). Monodisperse molecules are skipped with a
+warning.
 
 ### What the output means
 
@@ -1622,6 +1916,7 @@ var : mol-poly : end_value : 100
 | `end_value` | real | — (required) | last value of the sweep |
 | `scale` | `linear` / `exponential` | `linear` | `linear` = constant step; `exponential` = log-spaced (see below) |
 | `steps` | int | `1` | **exponential only**: number of steps per decade |
+| `extrapolate` | `true` / `false` | `true` | the secant predictor `x0 = 2x_k − x_{k−1}` that seeds each scan step from the third on with the two previous solutions. `false`: every step starts from the previous solution as it is, exactly like the same ladder written as `start` blocks. Set it where the profiles respond nonlinearly to the scanned parameter: an oil droplet grown by a `theta` scan needed 43–44 pseudohessian iterations per step without the predictor and 100–137 with it; a 10k-variable charged spherical `theta` ladder needed 227 instead of 27 warm JFNK steps on one step. Keep the default for benign ramps. Any other value than true/false (or 1/0, yes/no, on/off) raises. PySFBox extension |
 
 - **Linear** produces `round((end − start)/step) + 1` values (both ends
   included). If `step` has the wrong sign for the direction, the count collapses
@@ -1695,7 +1990,7 @@ var : mol-pol : phibulk : 0.1
 Any other item (`lat`/`mon`/`state`/`reaction` search) or other property raises
 `NotImplementedError`. The molecule must **declare an initial value** of the
 searched quantity (the search starts from it; `theta` may be implied by
-`n × chainlength`). When later `start` blocks re-trigger the same search (a
+`n × Q`, Q the molecular volume: the chain length unless a segment is sized). When later `start` blocks re-trigger the same search (a
 sweep: the accumulated `var` lines stay active), each search **starts from
 the previous start's found root** rather than the declared value — the sweep
 analogue of the field warm start (the root is unique, so only the path

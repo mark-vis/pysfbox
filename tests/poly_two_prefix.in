@@ -1,0 +1,43 @@
+// Polydispersity regression: a two-segment grafting prefix (X)1(Y)1 before
+// a polydisperse backbone (A)100 (dispersity 1.4), grafted at a wall.
+// Guards the backward-weight bug found in the 5 Jul 2026 review: the
+// backward propagator must carry the monomer weight AT each position (Y at
+// position 2, not the backbone A), else the prefix-segment densities are
+// corrupted (theta_X was ~8% off, breaking the mass sum rule). After the
+// fix theta_X = theta_Y = sigma exactly, one-pass matches a monodisperse
+// delta cross-check to 9e-16.
+// Every previously-shipped polydisperse input uses a single-segment prefix
+// (P=1), where the bug is dormant -- this is the first P>1 regression.
+lat : flat : geometry : planar
+lat : flat : n_layers : 40
+lat : flat : gradients : 1
+lat : flat : lattice_type : simple_cubic
+lat : flat : lowerbound : surface
+mon : S : freedom : frozen
+mon : S : frozen_range : lowerbound
+mon : X : freedom : pinned
+mon : X : pinned_range : 1;1
+mon : Y : freedom : free
+mon : A : freedom : free
+mon : W : freedom : free
+mon : A : chi_W : 0.4
+mon : Y : chi_W : 0.2
+mol : water : composition : (W)1
+mol : water : freedom : solvent
+mol : brush : composition : (X)1(Y)1(A)100
+mol : brush : freedom : restricted
+mol : brush : theta : 3
+mol : brush : dispersity : 1.4
+output : kal : append : false
+kal : mon : X : theta
+kal : mon : Y : theta
+kal : mon : A : theta
+kal : mol : brush : GN
+output : pro : append : false
+pro : mon : X : phi
+pro : mon : Y : phi
+pro : mon : A : phi
+pro : mol : brush : phi
+
+newton : isaac : tolerance : 1e-9
+start

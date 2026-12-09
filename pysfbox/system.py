@@ -16,6 +16,8 @@ import re
 import numpy as np
 
 from . import progress
+from .densenewton import DENSE_MAX_VARS as _DENSE_NEWTON_MAX_VARS
+from .densenewton import fd_jacobian
 from .inputreader import get_blocks, last, substitute_aliases
 from .lattice import Lattice1D, curved_face_radii
 from .latticend import LatticeND
@@ -70,24 +72,6 @@ class NegativeDensityError(InputAuditError):
 # non-negative weights through a non-negative stencil are >= 0 exactly, so
 # anything beyond rounding means a negative transition weight
 PHI_NEGATIVE_RTOL = 1e-12
-
-
-def fd_jacobian(residual, x, g=None):
-    """Forward-difference Jacobian J[i, j] = d g_i / d x_j of a residual
-    function, one residual evaluation per column.  The step per column is
-    sqrt(eps_machine) * (1 + |x_j|), the JFNK JVP convention."""
-    x = np.asarray(x, dtype=float)
-    if g is None:
-        g = np.asarray(residual(x), dtype=float).ravel()
-    n = x.size
-    J = np.empty((g.size, n))
-    sq = np.sqrt(np.finfo(float).eps)
-    for j in range(n):
-        h = sq * (1.0 + abs(x[j]))
-        xp = x.copy()
-        xp[j] += h
-        J[:, j] = (np.asarray(residual(xp), dtype=float).ravel() - g) / h
-    return J
 
 
 # warnings and notes already printed for this INPUT FILE (avoid per-scan-
@@ -152,7 +136,8 @@ _X_HELP = (
     "\n"
     "F is the Helmholtz energy (sys : free_energy); '-molname' subtracts "
     "n*mu of that molecule; '(statename_i,statename_j,n)' subtracts "
-    "n * theta_i * mu_j, with theta_i the amount of state i (sum over sites) "
+    "n * theta_i * mu_j, with theta_i the number of units in state i (sum "
+    "over sites; the amount divided by seg_size on a sized segment) "
     "and mu_j the chemical potential of state j, which must belong to a "
     "monomeric molecule (mol : X : mu-statename_j). Add as many entries as "
     "you wish. Example: X : F-water-Na-Cl is canonical in every molecule "
@@ -238,6 +223,59 @@ def parse_characteristic_X(spec, mol_names, states, monomer_of_state):
         terms.append((si, sj, hosts[0], n))
     return mols, terms
 
+
+# Newton-step budget of the dense FD-Jacobian Newton (`method : newton` and
+# the sized-system rescue): each step costs n_var + 1 residual evaluations,
+# so it is separate from (and much smaller than) the iteration limit
+DENSE_NEWTON_MAXIT = 300
+
+# once-per-START notes (tags); runner._reset_start_notes clears it at every
+# start, so a var scan prints them once, not once per scan step
+_START_NOTES = set()
+
+
+def _sized_solver_fix(explicit_jfnk, offer_newton=True):
+    """The keyword advice of the sized-system solver hint. offer_newton
+    False: the solve already ran the dense Newton of `method : newton`
+    (explicitly, or as the cascade's sized rescue) from the same guess, or
+    the system is beyond its FD-Jacobian cap -- recommending `method :
+    newton` would only repeat the failure."""
+    if not offer_newton:
+        return ("on a ramp/scan `method : jfnk-warm` with `newton : <name> "
+                ": jfnk_precond : local`, or a continuation in chi or "
+                "seg_size from a state that converges (`method : newton` "
+                "would not help: its dense Newton already ran from this "
+                "guess, or the system is beyond its size cap)")
+    if explicit_jfnk:
+        return ("`newton : <name> : jfnk_precond : local` (or `method : "
+                "newton`)")
+    return ("`method : newton`, or on a ramp/scan `method : jfnk-warm` "
+            "with `jfnk_precond : local`")
+
+
+def _sized_solver_hint(err, explicit_jfnk):
+    """Once per start: the explicit JFNK stage (`method : jfnk` /
+    `jfnk-warm`) stalled on a SIZED (seg_size) system that runs without
+    the local JFNK preconditioner. Advice only -- the cascade continues
+    unchanged. (Not printed when the default cascade's pseudohessian
+    stalls: its sized dense-Newton rescue usually converges those quickly,
+    e.g. tests/varsize_collapsed_brush.in in ~3 s; an unconverged solve
+    carries the same advice in its error.) Small solvents carry per-site
+    chi'/v couplings of order 10-50, and a swollen brush then has dozens
+    of Jacobian eigenvalues with negative real part: the pseudohessian
+    cannot hold even a converged state and bare GMRES stagnates above
+    tolerance (a toluene/methanol brush: ~7 min per step in the fallbacks,
+    which looked like a hang; with `jfnk_precond : local` the whole
+    909-state file ran in ~2 min). What works for one system need not
+    work for another, so this is a printed hint, not a default."""
+    if "sized_solver_hint" in _START_NOTES:
+        return
+    _START_NOTES.add("sized_solver_hint")
+    progress.clear()
+    print(f"  note: JFNK stalled at max|g| = {err:.2e} on a sized "
+          f"(seg_size) system; the fallback cascade continues, but this "
+          f"class (small solvent q, large per-site chi) usually converges "
+          f"much faster with {_sized_solver_fix(explicit_jfnk)}")
 
 
 class _Species:
@@ -591,6 +629,17 @@ class System:
                 self.it_species.extend(_Species(s, st) for st in s.states)
             else:
                 self.it_species.append(_Species(s))
+        # ITERATION VARIABLE CONVENTION: the solver iterates the
+        # PER-MOLECULE field x = v * w, where w is the per-site field
+        # (potential per unit volume) and v the segment's volume
+        # (seg.size, held per row in _it_q). The residual rows are scaled
+        # by v as well, so every row and column of the Jacobian is O(1)
+        # whatever the sizes: a small solvent has a large per-site chi
+        # (chi' / v), and the per-site convention mixed rows of O(1) and
+        # O(50) with columns of O(v). The fixed point is unchanged; v = 1
+        # everywhere is bit-identical (x / 1.0).
+        self._it_q = np.array([sp.seg.size for sp in self.it_species],
+                              dtype=float)
         # interaction partners for the chi terms: stateless segment types
         # (INCLUDING frozen walls) plus every state -- multistate mons never
         # appear as mon-level partners (Namics system.cpp:2146 ns<2 gates)
@@ -838,13 +887,22 @@ class System:
                     "1, or the keyword 'critical_ratio')")
             if ratio == "critical_ratio":
                 # the FH critical composition of an A/B pair: phi_A/phi_B =
-                # sqrt(N_B/N_A) (f''' = 0). Namics (system.cpp:899-901) uses
+                # sqrt(Q_B/Q_A) (f''' = 0; Q the molecular volume, = N for
+                # unsized chains). Namics (system.cpp:899-901) uses
                 # sqrt(N_A/N_B) -- the inverse; deliberate deviation (review
                 # 6 Oct 2026, #74). Do NOT revert in a Namics re-sync:
                 # tests/delta_critical_ratio.in guards it (the inverse flips
                 # the sign of the pinned phi_A - phi_B)
                 molA, molB = self.delta_molecules
-                self.phi_ratio = float(np.sqrt(molB.N / molA.N))
+                for dm in (molA, molB):
+                    if dm.poly:
+                        raise NotImplementedError(
+                            f"mol {dm.name}: phi_ratio : critical_ratio "
+                            "for a POLYDISPERSE delta molecule (the "
+                            "critical point needs the Mw/Mz moments, not "
+                            "one length) is not supported; declare the "
+                            "ratio as a number")
+                self.phi_ratio = float(np.sqrt(molB.Q / molA.Q))
             else:
                 self.phi_ratio = float(ratio)
                 if self.phi_ratio <= 0:
@@ -1000,8 +1058,10 @@ class System:
                                 or getattr(m, "poly", False)
                                 for m in hosts):
                 continue
-            amount = sum(m.theta * sum(q is seg for q in m.seq) / m.N
-                         for m in hosts)
+            # the volume share of this (unsized) segment type: theta x
+            # count x v / Q (= count / N when no segment is sized)
+            amount = sum(m.theta * sum(q is seg for q in m.seq) * seg.size
+                         / m.Q for m in hosts)
             room = float(self.lat.weighted_sum(self.gmask[seg.name]))
             if amount > room * (1.0 + 1e-9):
                 names = ", ".join(m.name for m in hosts)
@@ -1138,7 +1198,15 @@ class System:
             if m is self.solvent or m is self.neutralizer:
                 continue
             if m.freedom == "restricted":
-                if m.has_pinned \
+                if m.poly:
+                    # FLOATING restricted poly: per-length implied bulk
+                    # sum_n theta_n/GN_n, stashed by _compute_phi_poly from
+                    # the SAME one-pass stem as the density this iteration
+                    # (lag-free: compute_phis propagates the non-solvent
+                    # molecules first). Grafted/pinned poly brushes get 0.
+                    m.phibulk = (0.0 if m.has_pinned
+                                 else getattr(m, "_poly_pb", 0.0))
+                elif m.has_pinned \
                         or not np.isfinite(m.lnGN) or m.theta <= 0:
                     m.phibulk = 0.0
                 else:
@@ -1148,7 +1216,24 @@ class System:
                         min(np.log(m.theta) - m.lnGN, 300.0)))
             B += m.phibulk
             if self.charged:
-                A += m.phibulk * m.charge_per_seg()
+                if (m.poly and m.freedom == "restricted"
+                        and m.phibulk > 0):
+                    # the floating poly's BULK composition is
+                    # field-dependent, so the bulk charge is the species
+                    # split times the mean valences -- not
+                    # phibulk * charge_per_seg (exact only when the bulk
+                    # holds the declared composition)
+                    segs = {s.name: s for s in m.seq}
+                    Pn = len(m._pre_mons)
+                    Sn = 0 if m._term_mon == m.dist_mon else 1
+                    vpre = sum(segs[nm].mean_valence()
+                               for nm in m._pre_mons)
+                    vterm = segs[m._term_mon].mean_valence() if Sn else 0.0
+                    A += (m._poly_cb * (vpre + vterm)
+                          + (m.phibulk - (Pn + Sn) * m._poly_cb)
+                          * segs[m.dist_mon].mean_valence())
+                else:
+                    A += m.phibulk * m.charge_per_seg()
         if self.neutralizer is not None:
             # electroneutral bulk (Namics system.cpp:2560-2592): solvent and
             # neutralizer jointly fill the remaining volume AND cancel the
@@ -1166,8 +1251,41 @@ class System:
         for name in self.phibulk_seg:
             self.phibulk_seg[name] = 0.0
         for m in self.molecules.values():
+            if m.poly:
+                P = len(m._pre_mons)
+                S = 0 if m._term_mon == m.dist_mon else 1
+                if m.freedom == "restricted" and m.phibulk > 0:
+                    # FLOATING restricted poly: the bulk composition is
+                    # FIELD-DEPENDENT (short chains enrich in the implied
+                    # reservoir), so the split runs over the per-length
+                    # implied bulk -- prefix/terminal one per chain
+                    # (bulk chain density cb), backbone the rest.
+                    cb = m._poly_cb
+                    for mon in m._pre_mons:
+                        self.phibulk_seg[mon] += cb
+                    self.phibulk_seg[m.dist_mon] += \
+                        m.phibulk - (P + S) * cb
+                    if S:
+                        self.phibulk_seg[m._term_mon] += cb
+                    continue
+                # FREE poly (the declared side IS the bulk side): the
+                # REALIZED expected composition (prefix + mean backbone +
+                # optional terminal, over the realized Nn); the declared
+                # block counts over the realized N would not sum to 1
+                for mon in m._pre_mons:
+                    self.phibulk_seg[mon] += m.phibulk / m.N
+                self.phibulk_seg[m.dist_mon] += \
+                    m.phibulk * (m.N - P - S) / m.N
+                if S:
+                    self.phibulk_seg[m._term_mon] += m.phibulk / m.N
+                continue
+            # VOLUME fractions: a chain's bulk phi splits as cnt*v/Q per
+            # segment type -- a count split cnt/N would move a mixed-size
+            # chain's uniform state off phi_b (dev review 6 Oct 2026,
+            # finding 1); identical to cnt/N when every v is 1
             for mon, cnt in m.blocks:
-                self.phibulk_seg[mon] += m.phibulk * (cnt / m.N)
+                self.phibulk_seg[mon] += m.phibulk * (
+                    cnt * self.segments[mon].size / m.Q)
 
     def compute_phis(self, u, psi=None, EE=None):
         """u: (n_it_species, M). Computes all molecule and segment densities.
@@ -1189,11 +1307,15 @@ class System:
                 # clip: transiently wild potentials must not overflow exp;
                 # the converged fields are far inside this range. U_CLIP is
                 # shared with the composition-law cap in model.compute_phi.
-                u_tot = u[i]
+                # Sized segments: the packing field and the Born/dielectric
+                # self-energy scale with the particle VOLUME v = s.size;
+                # the Coulomb energy is per CHARGE and does not. v = 1
+                # leaves this bit-identical.
+                u_tot = s.size * u[i]
                 if psi is not None:
                     if s.valence != 0.0:
                         u_tot = u_tot + s.valence * psi
-                    u_tot = u_tot - s.epsilon * EE
+                    u_tot = u_tot - s.size * s.epsilon * EE
                 G1[s.name] = np.exp(-np.clip(u_tot, -U_CLIP, U_CLIP)) \
                     * self.gmask[s.name]
                 i += 1
@@ -1201,11 +1323,12 @@ class System:
             W = np.zeros(self.lat.M)
             weights = []
             for st in s.states:
-                u_tot = u[i]
+                u_tot = s.size * u[i]
                 if psi is not None:
                     if st.valence != 0.0:
                         u_tot = u_tot + st.valence * psi
-                    u_tot = u_tot - s.epsilon * EE   # eps is mon-level
+                    # eps is mon-level; Born scales with the volume v
+                    u_tot = u_tot - s.size * s.epsilon * EE
                 w = st.alphabulk * np.exp(-np.clip(u_tot, -U_CLIP, U_CLIP))
                 weights.append(w)
                 W += w
@@ -1223,13 +1346,16 @@ class System:
         if self.constraintfields:
             b = np.clip(self.beta, -U_CLIP, U_CLIP)
             molA, molB = self.delta_molecules
-            _dfac = {molA.name: np.exp(-b), molB.name: np.exp(b)}
+            _dsign = {molA.name: -1.0, molB.name: 1.0}
 
             def G1_for(m):
-                f = _dfac.get(m.name)
-                if f is None:
+                sgn = _dsign.get(m.name)
+                if sgn is None:
                     return G1
-                return {k: v * f for k, v in G1.items()}
+                # beta enforces a VOLUME-fraction constraint, so a sized
+                # segment feels sgn * v * beta; v = 1 is exp(-+beta)
+                return {k: v * np.exp(sgn * self.segments[k].size * b)
+                        for k, v in G1.items()}
         else:
             def G1_for(m):
                 return G1
@@ -1279,9 +1405,71 @@ class System:
         f = lat.set_bounds(prof, lower_value=lower, upper_value=upper)
         return lat.site_average(f)
 
+    def _local_precond(self, x):
+        """Local species-block preconditioner for JFNK (`newton :
+        jfnk_precond : local`, 5 Oct 2026). Approximates the residual
+        Jacobian by its SAME-SITE part: every species' density responds
+        locally, dphi_k/du_k = -v_k phi_k (exact for single-segment
+        molecules, the ideal-segment estimate for chains), and site averages
+        are taken as identity. With S_p = phi_p/phitot the u-space block is
+
+            B_ik = delta_ik - (D_k/phitot) (chi_ik - sum_p chi_ip S_p),
+            J_ik = B_ik - mean_i B_ik - D_k/phitot^2,
+
+        (the mean is the alpha elimination, the last term the
+        incompressibility row), rescaled to the iterated x = v*u and the
+        v-weighted rows (v = self._it_q, the local `q` below). One S x S
+        solve per site, built at the current iterate. Born for sized
+        solvents: their per-site chi'/v couplings are large AND local,
+        which is what made the unpreconditioned GMRES take 200-550 matvecs
+        per Newton step. Right preconditioning: the root is unchanged,
+        only the Krylov path. Returns v -> M^-1 v."""
+        S = len(self.it_species)
+        M = self.lat.M
+        self.residual(x)                  # refresh phi at x
+        phit = np.where(self.phitot > 1e-12, self.phitot, 1.0)
+        q = self._it_q
+        phi = np.array([sp.phi for sp in self.it_species])        # (S, M)
+        D = -q[:, None] * phi                                      # (S, M)
+        names = [sp.name for sp in self.it_species]
+        chi = np.zeros((S, len(self.partners)))
+        kidx = {}
+        for i, si in enumerate(self.it_species):
+            for j, p in enumerate(self.partners):
+                chi[i, j] = _species_chi(si, p)
+        for j, p in enumerate(self.partners):
+            if p.name in names:
+                kidx[names.index(p.name)] = j
+        Sp = np.array([p.phi for p in self.partners]) / phit       # (P, M)
+        chiS = chi @ Sp                                            # (S, M)
+        chi_ik = np.zeros((S, S))
+        for k, j in kidx.items():
+            chi_ik[:, k] = chi[:, j]
+        # B[m, i, k]
+        B = (np.eye(S)[None, :, :]
+             - (D.T / phit[:, None])[:, None, :]
+             * (chi_ik[None, :, :] - chiS.T[:, :, None]))
+        J = B - B.mean(axis=1, keepdims=True) \
+            - (D.T / phit[:, None] ** 2)[:, None, :]
+        J = J * (q[None, :, None] / q[None, None, :])
+        live = self.ksam > 0
+        J[~live] = np.eye(S)
+        try:
+            Jinv = np.linalg.inv(J)
+        except np.linalg.LinAlgError:
+            Jinv = np.linalg.pinv(J)
+        nf = S * M
+
+        def m_inv(v):
+            out = v.copy()
+            vb = v[:nf].reshape(S, M).T                             # (M, S)
+            out[:nf] = np.einsum("mik,mk->mi", Jinv, vb).T.ravel()
+            return out
+        return m_inv
+
     def residual(self, x):
         lat = self.lat
-        u = self.unpack(x)
+        u = self.unpack(x) / self._it_q[:, None]     # per-site field w
         S = len(self.it_species)
         if self.constraintfields:
             # beta is the LAST M-block; store it pre-masked so off-mask
@@ -1341,6 +1529,7 @@ class System:
         with np.errstate(divide="ignore"):
             incompr = np.where(phitot > 0, 1.0 / phitot - 1.0, 0.0)
         g += incompr
+        g *= self._it_q[:, None]            # per-molecule residual rows
         g *= self.ksam
         self.phitot = phitot
         parts = [g.ravel()]
@@ -1411,9 +1600,11 @@ class System:
                 # per-state epsilon exists in Namics either).
                 for st in seg.states:
                     if st.valence != 0.0:
-                        q += st.valence * st.phi
+                        q += st.valence * st.phi / seg.size
             elif seg.valence != 0.0:
-                q += seg.valence * seg.phi
+                # valence is per PARTICLE; the source is charge per
+                # VOLUME: valence x (number density) = valence * phi / v
+                q += seg.valence * seg.phi / seg.size
             eps += seg.epsilon * phib
             phitot_b += phib
         pt_safe = np.where(phitot > 0, phitot, 1.0)
@@ -1708,10 +1899,15 @@ class System:
         omega = np.zeros(lat.M)
         for m in self.molecules.values():
             # translational term -(phi/N - phibulk/N): the chain number
-            # density minus its bulk value, in the same floating-point
-            # order as the development tree, so the two trees' outputs
-            # stay byte-identical
-            omega -= m.phi / m.N - m.phibulk / m.N
+            # density minus its bulk value (Molecule.chain_density /
+            # bulk_chain_density, in the same floating-point order as the
+            # development tree, so the two trees' outputs stay
+            # byte-identical). A POLYDISPERSE molecule books it per chain
+            # length (each length is its own species): -sum_n (phi_n -
+            # phib_n)/n. The single-Nn form has the right total in a closed
+            # box but books it on the wrong sites and, for a floating
+            # restricted one, against the wrong bulk reference.
+            omega -= m.chain_density() - m.bulk_chain_density()
         omega -= self.alpha
         # chi pairs at species level: stateless mons + states (state chi
         # inheritance/overrides via _species_chi; state-resolved phi/side/
@@ -1795,12 +1991,13 @@ class System:
         validated column-by-column)."""
         lat = self.lat
         F = np.zeros(lat.M)
-        # translational entropy: sum_mol phi_mol * log(N n / GN) / N
+        # translational entropy: sum_mol phi_mol * log(Q n / GN) / Q
+        # (Q the molecular volume, = N for unsized segments)
         for m in self.molecules.values():
-            theta = lat.weighted_sum(m.phi)            # = N * n
+            theta = lat.weighted_sum(m.phi)            # = Q * n
             if theta <= 0:
                 continue
-            constant = (np.log(theta) - m.lnGN) / m.N  # log(N n / GN)/N
+            constant = (np.log(theta) - m.lnGN) / m.Q  # log(theta/GN)/Q
             F += m.phi * constant
         # field term: -sum_{free species} phi_i * u_i. For multistate mons
         # this is -sum_s phi_s u_s, which carries the state-mixing entropy
@@ -1848,9 +2045,11 @@ class System:
             # KSAM mask below removes the electrode/surface sites). This was
             # missing from the fixed-charge port (GP was oracle-exact, F was
             # off by the field terms; found in the weak-charge validation).
+            # (a sized segment: the Coulomb part counts particles,
+            # phi/v; the Born part is per volume, like the packing field)
             for sp in self.it_species:
                 if sp.valence != 0.0:
-                    F -= sp.phi * sp.valence * self.psi
+                    F -= sp.phi * sp.valence / sp.seg.size * self.psi
                 F += sp.phi * sp.seg.epsilon * self.EE
         # chi term: sum_{j free} sum_k chi'_jk phi_j <phi_k>,
         # chi halved unless k is frozen (double-counting convention);
@@ -1872,10 +2071,11 @@ class System:
         # systems (why chi-free F-validations pass); required so that
         # F = Omega + sum n*mu (the mu double-sum carries the matching f_j
         # f_k piece). Found in the 5 Jul 2026 physics review.
+        # POLYDISPERSE molecules use the REALIZED composition and the
+        # per-length pair moment (Molecule.poly_composition): the reference
+        # is sum_n n_n c_j(n) c_k(n)/n, not the declared blocks.
         for m in self.molecules.values():
-            frac = {}
-            for mon, cnt in m.blocks:
-                frac[mon] = frac.get(mon, 0.0) + cnt / m.N
+            frac, cov = self._mol_fractions(m)
             const = 0.0
             for sj in self.partners:
                 fj = frac.get(sj.seg.name, 0.0) * sj.alphabulk
@@ -1886,6 +2086,10 @@ class System:
                     if chi:
                         fk = frac.get(sk.seg.name, 0.0) * sk.alphabulk
                         const -= 0.5 * chi * fj * fk
+                        if cov:
+                            const -= (0.5 * chi * sj.alphabulk * sk.alphabulk
+                                      * cov.get((sj.seg.name, sk.seg.name),
+                                                0.0))
             if const:
                 F += m.phi * const
         F *= self.ksam
@@ -1918,7 +2122,7 @@ class System:
         mu = 0). A present molecule whose ln GN is not finite (a died or
         unpropagated propagator) has no number: returns None, which the
         kal lookup prints as NiN after a note (review 27 Oct 2026, #66)."""
-        N = mol.N
+        Q = mol.Q
         theta = mol.get_theta()
         if theta <= 0:
             return -np.inf
@@ -1932,10 +2136,11 @@ class System:
                       "NiN")
             return None
         mu = np.log(theta) - mol.lnGN + 1.0
-        mu -= N * sum(m.phibulk / m.N for m in self.molecules.values())
-        frac = {}
-        for mon, cnt in mol.blocks:
-            frac[mon] = frac.get(mon, 0.0) + cnt / N
+        # bulk chain number density, per length for a floating restricted
+        # polydisperse molecule (lockstep with grand_potential_density)
+        mu -= Q * sum(m.bulk_chain_density()
+                      for m in self.molecules.values())
+        frac, cov = self._mol_fractions(mol)
         # species-level double sum: a state contributes its bulk-fraction
         # share of both the segment bulk density and the molecule fraction
         # (phibulk_s = phibulk_X*alphabulk_s, f_s = f_X*alphabulk_s; cf.
@@ -1953,8 +2158,74 @@ class System:
                            * sk.alphabulk)
                     fk = frac.get(sk.seg.name, 0.0) * sk.alphabulk
                     chi_sum += 0.5 * chi * (pbj - fj) * (pbk - fk)
-        mu -= N * chi_sum
+                    if cov:
+                        # polydisperse: mu is the NUMBER AVERAGE of the
+                        # per-length mu_n, whose quadratic term averages
+                        # c_j c_k/n (Molecule.poly_composition)
+                        chi_sum += (0.5 * chi * sj.alphabulk * sk.alphabulk
+                                    * cov.get((sj.seg.name, sk.seg.name),
+                                              0.0))
+        mu -= Q * chi_sum
         return mu
+
+    def _mol_fractions(self, mol):
+        """VOLUME fraction f_j of each segment type in molecule `mol`
+        (cnt*v/Q from the declared blocks; cnt/N when no segment is sized)
+        and, for a POLYDISPERSE molecule, the realized
+        composition plus the pair-moment excess cov
+        (Molecule.poly_composition); cov is None otherwise, so the
+        monodisperse path is untouched."""
+        if mol.poly:
+            return mol.poly_composition()
+        frac = {}
+        for mon, cnt in mol.blocks:
+            frac[mon] = frac.get(mon, 0.0) \
+                + cnt * self.segments[mon].size / mol.Q
+        return frac, None
+
+    # ---- free polydisperse placeholder gate (review 6 Oct 2026) ----------
+    # A FREE polydisperse molecule keeps the mixture placeholder GN = 1
+    # (lnGN = 0): each length is its own species at its own bulk density,
+    # and no single effective GN makes both F and the molecule's mu exact
+    # (its mu would depend on the box size; n = theta/N counts with the
+    # BULK mean length). The columns built on it -- mol mu/n/GN of that
+    # molecule, sys free_energy and the free_energy_density profile --
+    # print NiN with a one-time note, and searches on them raise. Omega
+    # (chain_density per length), theta, profiles and the other molecules'
+    # mu are exact and not gated; restricted (grafted or floating) poly
+    # molecules have the exact GN.
+    _FREE_POLY_MOL = ("mu", "Mu", "MU", "n", "GN")
+    _FREE_POLY_SYS = ("free_energy", "free_energy(po)",
+                      "free_energy_density")
+
+    def free_poly_molecules(self):
+        """Names of the FREE polydisperse molecules (GN = 1 placeholder)."""
+        return [m.name for m in self.molecules.values()
+                if m.poly and m.freedom == "free"]
+
+    def free_poly_gated(self, key, name, prop):
+        """True when (key, name, prop) is a column built on the free
+        polydisperse GN = 1 placeholder (see the block comment above)."""
+        prop = prop.replace(" ", "")
+        if key == "mol":
+            return ((prop in self._FREE_POLY_MOL or prop.startswith("mu-"))
+                    and name in self.free_poly_molecules())
+        if key == "sys":
+            return (prop in self._FREE_POLY_SYS
+                    and bool(self.free_poly_molecules()))
+        return False
+
+    def _free_poly_nin(self, label):
+        if label in _WARN_NOTES:                # once per process
+            return
+        _WARN_NOTES.add(label)
+        names = ", ".join(self.free_poly_molecules())
+        print(f"  note: {label}: not defined with a FREE polydisperse "
+              f"molecule ({names}): its translational term uses the "
+              "GN = 1 mixture placeholder (each length is its own species; "
+              "no single GN makes F and mu exact, mu would depend on the "
+              "box size) -> NiN. grand_potential, theta and profiles are "
+              "exact; declare the molecule restricted for exact F/mu")
 
     # ---- the characteristic function X (Namics sys : X) ---------------------
     def characteristic_X(self):
@@ -1994,9 +2265,12 @@ class System:
                 return None, None
             X -= n * mu
         for si, sj, host, n in self.X_states:
-            st = next(st for sg in self.segments.values()
-                      for st in sg.states if st.name == si)
-            count = n * self.lat.weighted_sum(st.phi)
+            # mu-<s_j> is per molecule of its monomeric host, so it pairs
+            # with the NUMBER of s_i units, theta_si / v_i (v_i the volume
+            # of the segment carrying s_i; = theta_si for unit segments)
+            sg, st = next((sg, st) for sg in self.segments.values()
+                          for st in sg.states if st.name == si)
+            count = n * self.lat.weighted_sum(st.phi) / sg.size
             if count == 0:
                 # no s_i units: the term is 0 whatever mu-<s_j> is (an
                 # absent host gives -inf; 0 * -inf = nan, review #66)
@@ -2058,6 +2332,9 @@ class System:
             if prop == "volume":
                 return "real", self.lat.volume
         if key == "sys":
+            if self.free_poly_gated("sys", name, prop):
+                self._free_poly_nin(f"sys : {prop}")
+                return None, None
             if prop == "grand_potential":
                 return "real", self.grand_potential()
             if prop == "electrode_charge":
@@ -2167,6 +2444,9 @@ class System:
                                             - lat.L_sum * st.phibulk)
         if key == "mol" and name in self.molecules:
             m = self.molecules[name]
+            if self.free_poly_gated("mol", name, prop):
+                self._free_poly_nin(f"mol : {name} : {prop}")
+                return None, None
             # per-state chemical potential mu-STATE = Mu + ln(alphabulk_s)
             # (Namics molecule.cpp:2079-2088, chainlength-1 molecules only;
             # computed FRESH here -- Namics accumulates across output
@@ -2196,15 +2476,66 @@ class System:
                       "use ln GN and are exact)")
                 return float("inf")
 
+            def _dual_moments(side):
+                """(Mn, Mw) of the realized SYSTEM or BULK weight-fraction
+                distribution (side = 'w_sys'/'w_bulk'); monodisperse ->
+                (N, N)."""
+                if not m.poly:
+                    return float(m.N), float(m.N)
+                d = m.dual_distributions()
+                w, nn = d[side], d["n"].astype(float)
+                if w.sum() <= 0:
+                    return float("nan"), float("nan")
+                mn = 1.0 / (w / nn).sum() * w.sum()
+                mw = (w * nn).sum() / w.sum()
+                return mn, mw
+
+            def _length_moments():
+                """Realized WHOLE-CHAIN length moments (Mn, Mw, Mz). For a
+                polydisperse molecule computed from the ACTUAL discrete
+                distribution f (support truncation shows up honestly --
+                declared block-PDI 2.0 realizes ~1.95 -- and the fixed
+                prefix narrows the whole-chain PDI below the declared block
+                value); monodisperse: all equal N."""
+                if m.poly:
+                    nn = np.arange(len(m.f), dtype=float)
+                    w0 = float(m.f.sum())
+                    m1 = float((nn * m.f).sum())
+                    m2 = float((nn ** 2 * m.f).sum())
+                    m3 = float((nn ** 3 * m.f).sum())
+                    return m1 / w0, m2 / m1, m3 / m2
+                return float(m.N), float(m.N), float(m.N)
+
             table = {"theta": m.get_theta, "theta_exc": m.get_theta_exc,
                      # Namics accepts both spellings (oracle-checked 21 Jul
                      # 2026: identical columns)
                      "thetaexc": m.get_theta_exc,
+                     # realized length-distribution moments (PySFBox
+                     # extension; see _length_moments)
+                     "Mn": lambda: _length_moments()[0],
+                     "Mw": lambda: _length_moments()[1],
+                     "Mz": lambda: _length_moments()[2],
+                     "PDI": lambda: (_length_moments()[1]
+                                     / _length_moments()[0]),
+                     # SYSTEM vs BULK realized moments (PySFBox extension,
+                     # Molecule.dual_distributions: restricted DECLARES the
+                     # system side, free the bulk side; the other follows
+                     # from the per-length GN_n -- fractionation made
+                     # quantitative). Plain Mn/Mw/Mz/PDI above stay the
+                     # DECLARED-side realized moments.
+                     "Mn_sys": lambda: _dual_moments("w_sys")[0],
+                     "Mw_sys": lambda: _dual_moments("w_sys")[1],
+                     "PDI_sys": lambda: (_dual_moments("w_sys")[1]
+                                         / _dual_moments("w_sys")[0]),
+                     "Mn_bulk": lambda: _dual_moments("w_bulk")[0],
+                     "Mw_bulk": lambda: _dual_moments("w_bulk")[1],
+                     "PDI_bulk": lambda: (_dual_moments("w_bulk")[1]
+                                          / _dual_moments("w_bulk")[0]),
                      "phibulk": lambda: m.phibulk,
                      "Mu": lambda: self.chemical_potential(m),
                      "MU": lambda: self.chemical_potential(m),
                      "mu": lambda: self.chemical_potential(m),
-                     "n": lambda: theta / m.N,
+                     "n": lambda: theta / m.Q,
                      "N": lambda: m.N, "GN": _gn,
                      "chainlength": lambda: m.N,
                      # extremes over the FREE sites: a frozen interior
@@ -2311,24 +2642,35 @@ class System:
 
     def _full_potential(self, i):
         """The potential iteration species i actually feels, in kT: the
-        exponent of its Boltzmann weight in compute_phis, u + valence*psi
-        - eps*EE. This is what Namics' Seg->u holds after PutU and what
-        `pro mon : X : u` / `u-<state>` print; the bare iteration variable
-        u omits the electrostatic and Born parts (review finding 50,
+        exponent of its Boltzmann weight in compute_phis,
+        v*w + valence*psi - v*eps*EE (w the per-site field, v the segment
+        volume seg_size^3). This is what Namics' Seg->u holds after PutU
+        and what `pro mon : X : u` / `u-<state>` print; the bare per-site
+        field omits the electrostatic and Born parts (review finding 50,
         7 Oct 2026: counter-ions at a charged wall printed a repulsive u
-        where they accumulate). Uncharged species: unchanged."""
+        where they accumulate). Uncharged unit-size species: unchanged."""
         sp = self.it_species[i]
-        u_tot = self._last_u[i]
+        s = sp.seg
+        u_tot = s.size * self._last_u[i]
         if self.charged:
             if sp.valence != 0.0:
                 u_tot = u_tot + sp.valence * self.psi
-            u_tot = u_tot - sp.seg.epsilon * self.EE
+            u_tot = u_tot - s.size * s.epsilon * self.EE
         return u_tot
 
     def get_profile(self, key, name, prop):
         """Profile arrays for .pro output (interior incl. ghosts)."""
         if key == "mol" and name in self.molecules and prop == "phi":
             return self.molecules[name].phi
+        if (key == "mol" and name in self.molecules
+                and self.molecules[name].poly
+                and re.fullmatch(r"phi-\d+", prop)):
+            # per-length density of a polydisperse molecule (PySFBox
+            # extension): phi-<n> = the profile of the total-length-n chains
+            # only, one propagation in the converged field (see
+            # Molecule.phi_of_length). n as in the .dist output; on a
+            # monodisperse molecule the request falls through to NiN.
+            return self.molecules[name].phi_of_length(int(prop[4:]))
         if key == "mol" and name in self.molecules and prop.startswith("phi_"):
             # per-monomer contribution to a molecule's density
             # (Namics underscore notation, e.g. mol : poly : phi_A). Zero
@@ -2369,6 +2711,9 @@ class System:
             # the delta-constraint Lagrange field (PySFBox extension --
             # Namics does not expose it; nonzero only on delta_range sites)
             return self.beta
+        if key == "sys" and self.free_poly_gated("sys", name, prop):
+            self._free_poly_nin(f"sys : {prop}")
+            return None
         if key == "sys" and prop == "free_energy_density":
             return self.free_energy_density()
         if key == "sys" and prop == "grand_potential_density":
@@ -2475,18 +2820,26 @@ class System:
         # pad with zeros for the trailing psi block (charged systems), else
         # solve() silently rejects the guess by size (latent bug, fixed
         # 21 Jul 2026 in lockstep with the dev tree)
-        x0 = U.ravel()
+        x0 = (U * self._it_q[:, None]).ravel()      # x = v * w
         return np.concatenate([x0, np.zeros(self.n_var() - x0.size)])
 
     # ---- solver --------------------------------------------------------------
     # the dense pseudohessian stores n^2 Hessian factors and pays O(n^2) work
     # per secant update, so it is the primary only below this many variables
-    # (n_it_species * M); above it we stay with Anderson only.
+    # (n_it_species * M); above it Anderson is the primary of the default
+    # cascade (`method : jfnk` runs the matrix-free Newton-Krylov at any n).
     NEWTON_MAX_VARS = 4000
+
+    # the solver names System.solve accepts (runner._newton_options maps
+    # the .in spellings onto them)
+    NEWTON_METHODS = (None, "pseudohessian", "hessian", "anderson", "newton",
+                      "jfnk", "jfnk-warm")
 
     def solve(self, x0=None, tolerance=1e-7, iterationlimit=1000,
               deltamax=0.1, m_anderson=8, warmup=200, verbose=False,
-              method="pseudohessian", engine=None):
+              method="pseudohessian", engine=None, warm_start=False,
+              jfnk_maxit=None, jfnk_precond=None, krylov_tol=None,
+              krylov_restart=None):
         """Namics-style solver cascade. With the default method (pseudohessian,
         the Namics default) and a problem small enough for its dense Hessian
         (n_var <= NEWTON_MAX_VARS), the translated Namics pseudohessian
@@ -2494,25 +2847,162 @@ class System:
         warm-start guess or from zeros -- exactly like Namics, and typically in
         Namics-like iteration counts. Anderson-accelerated Picard (with a
         damped-Picard warmup on cold starts) is the fallback, and remains the
-        primary for large problems and for explicitly non-default methods.
-        Two final rescue stages handle the stiffest cases: an extended-budget
-        pseudohessian from the original guess, then a one-shot full-Hessian
-        anchor."""
-        # `engine` and any unrecognised `method` are accepted but ignored:
-        # PySFBox runs on pure NumPy, and an unknown method simply uses the
-        # default solver cascade below (the runner notes it). Both give the
-        # same converged result, so this is never silently wrong.
+        primary for large problems and for `method : anderson`.
+        Final rescue stages handle the stiffest cases: an extended-budget
+        pseudohessian from the original guess, a one-shot full-Hessian
+        anchor, and a Newton polish of a near-converged stall.
+
+        SIZED systems (any `seg_size` != 1) get one more stage after the
+        pseudohessian: a dense finite-difference Newton (densenewton.py).
+        The per-site chi of a small solvent is chi'/v, the polymer ->
+        solvent Jacobian block then carries entries of order 10-50, and
+        the identity-started pseudohessian stalls in collapsed states.
+
+        Opt-in methods (PySFBox extensions, not in Namics), all ROOT
+        FINDERS -- they do not branch-follow like the pseudohessian -- and
+        all backed by the cascade above, so a stall is never worse than the
+        default:
+        - `method : newton`: the dense FD-Jacobian Levenberg-Marquardt
+          Newton as the primary (n_var <= densenewton.DENSE_MAX_VARS; above
+          that a note and the default cascade).
+        - `method : jfnk`: the matrix-free Jacobian-free Newton-Krylov
+          (newtonkrylov.py) as the primary of EVERY solve.
+        - `method : jfnk-warm`: JFNK only when `warm_start=True` (the runner
+          sets it for continuation steps: later starts, var-scan steps,
+          search probes); cold/first solves keep the branch-following
+          pseudohessian. Warm continuation starts inside the target basin,
+          which defuses most of the branch-hop risk; a LARGE jolt between
+          starts in a multi-solution landscape can still hop.
+
+        `jfnk_maxit` (`newton : jfnk_maxit`) is the JFNK Newton-step budget
+        (default max(60, iterationlimit // 20)); `jfnk_precond : local`
+        right-preconditions the Krylov solves (System._local_precond);
+        `krylov_tol` / `krylov_restart` set the GMRES forcing term and
+        restart length (defaults 0.1, or 0.01 with the preconditioner, and
+        min(150, max(30, n // 100))). A looser forcing term changes the
+        Newton path, never the acceptance test (max|g| <= tolerance on the
+        same residual). A krylov value that no JFNK stage used prints a note
+        once per input file (not on the cold first solve of
+        `method : jfnk-warm`, which runs the pseudohessian by design).
+
+        `engine` is accepted but ignored: PySFBox runs on pure NumPy (the
+        runner notes a non-NumPy engine)."""
         n = self.n_var()
         x0 = None if (x0 is None or x0.size != n) else x0
+        if method not in self.NEWTON_METHODS:
+            # the runner normalises the .in names; a direct call with a
+            # typo would otherwise run a different stage without a word
+            raise ValueError(
+                f"System.solve: unknown method {method!r}; the names are "
+                + ", ".join(repr(k) for k in self.NEWTON_METHODS[1:]))
         # method:hessian = Namics' full-Hessian mode (recomputed every
         # iteration; solve_scf.cpp:195), using the finite-difference
         # numhessian -- expensive beyond a few hundred variables.
         full_h = (method == "hessian")
-        ph_primary = (method in (None, "pseudohessian", "hessian")
+        # JFNK as the primary: always under `method : jfnk`, on warm
+        # continuation solves only under `jfnk-warm`. NOTE: an automatic
+        # cold-start JFNK path was tried in the development tree and
+        # reverted -- a cold first solve of a MULTI-solution problem can
+        # land JFNK on a different valid fixed point than the
+        # pseudohessian/Namics, and there is no cheap a-priori test for
+        # multi-solution. Once a ladder switches to JFNK it should STAY on
+        # it: handing a JFNK-converged state back to the pseudohessian cost
+        # 27k iterations (vs 11k along the all-pseudohessian path) on a
+        # stiff charged ladder.
+        explicit_jfnk = (method == "jfnk"
+                         or (method == "jfnk-warm" and warm_start))
+        ph_primary = (method in (None, "pseudohessian", "hessian", "jfnk",
+                                 "jfnk-warm")
                       and n <= self.NEWTON_MAX_VARS)
         it = 0
         x, err, ok = np.zeros(n), np.inf, False
-        if ph_primary:
+        # sized (seg_size != b) systems: see the docstring; they get the
+        # dense-Newton rescue stage (0a) below
+        sized = any(s.size != 1.0 for s in self.segments.values())
+        # True once the dense Newton has run in this solve: the sized
+        # rescue (0a) is then not repeated, and the sized error advice does
+        # not send the user to `method : newton`
+        dense_ran = False
+        if method == "newton" and n > _DENSE_NEWTON_MAX_VARS:
+            # no dense stage above the FD-Jacobian cap: the default cascade
+            ph_primary = n <= self.NEWTON_MAX_VARS
+            if "dense_newton_skipped" not in _WARN_NOTES:
+                _WARN_NOTES.add("dense_newton_skipped")
+                progress.clear()
+                print(f"  note: method : newton skipped: {n} variables "
+                      f"exceed the dense Newton's FD-Jacobian cap "
+                      f"{_DENSE_NEWTON_MAX_VARS}; using the default solver "
+                      f"cascade. Note printed once per input file")
+        elif method == "newton":
+            # opt-in dense FD-Jacobian Levenberg-Marquardt Newton. A root
+            # finder; a stall (or a propagator death) falls through to the
+            # cascade below.
+            dense_ran = True
+            try:
+                x, it, err, ok = self._solve_dense_newton(
+                    x0, tolerance, iterationlimit, deltamax, verbose)
+            except (FloatingPointError, np.linalg.LinAlgError):
+                pass                          # fall through to the cascade
+            ph_primary = n <= self.NEWTON_MAX_VARS
+            if not ok and verbose:
+                print(f"    dense Newton stalled at max|g| = {err:.2e}; "
+                      f"standard cascade fallback")
+        # GMRES restart length, scaled with n (an ill-conditioned 11k-var
+        # composition jolt wasted ~400 matvecs per Newton step across
+        # restart cycles at restart 30: 147 s, vs 23 s at restart 100).
+        # Well-conditioned solves exit GMRES long before the restart cap,
+        # so a longer restart only costs memory.
+        kry_restart = min(150, max(30, n // 100))
+        if krylov_restart is not None:
+            kry_restart = int(krylov_restart)
+        # JFNK Newton-step budget: `newton : jfnk_maxit` when given, else
+        # iterationlimit // 20 (at least 60). A hard default cap is not
+        # used: on stiff nucleation starts the JFNK stage is the stage that
+        # converges the problem and may need a few hundred Newton steps.
+        jmaxit = (int(jfnk_maxit) if jfnk_maxit
+                  else max(60, int(iterationlimit) // 20))
+        # optional physics preconditioner for the JFNK Krylov solves
+        jfnk_pc, jfnk_ktol = None, 0.1
+        if jfnk_precond == "local":
+            # a preconditioned Krylov solve is cheap (~18 matvecs per Newton
+            # step on a sized brush vs 45-550 bare), so a 10x tighter
+            # forcing term pays: better Newton directions, fewer damped steps
+            jfnk_pc, jfnk_ktol = self._local_precond, 0.01
+        elif jfnk_precond not in (None, "none", "off", "false"):
+            raise ValueError(f"newton : jfnk_precond : {jfnk_precond} -- "
+                             "use 'local' (or leave it out)")
+        if krylov_tol is not None:
+            # an explicit forcing term wins over both defaults
+            jfnk_ktol = float(krylov_tol)
+        if explicit_jfnk and not ok:
+            # opt-in matrix-free Newton-Krylov primary. A stall or a
+            # propagator death falls through to the pseudohessian + Anderson
+            # cascade below, so it is never worse than the default.
+            from . import newtonkrylov
+            try:
+                xk, itk, errk, okk = newtonkrylov.solve_jfnk(
+                    self.residual, x0 if x0 is not None else np.zeros(n),
+                    tolerance, maxit=jmaxit, restart=kry_restart,
+                    verbose=verbose, precond=jfnk_pc, krylov_tol=jfnk_ktol)
+                it += itk
+                if okk or errk < err:
+                    x, err, ok = xk, errk, okk
+            except FloatingPointError:
+                pass                          # fall through to the pseudohessian
+            if not ok and sized and jfnk_pc is None:
+                _sized_solver_hint(err, explicit_jfnk)
+        elif (krylov_tol is not None or krylov_restart is not None) \
+                and not (method == "jfnk-warm" and not warm_start):
+            # a cold jfnk-warm solve runs the pseudohessian by design; the
+            # krylov options are for the warm steps that follow (no note)
+            if "krylov_unused" not in _WARN_NOTES:
+                _WARN_NOTES.add("krylov_unused")
+                print("  note: newton : krylov_tol / krylov_restart was NOT "
+                      "used: no JFNK stage ran in this solve; the result is "
+                      "the one without it. The options apply only to "
+                      "method : jfnk and to the warm steps of "
+                      "method : jfnk-warm")
+        if ph_primary and not ok:
             # (0) pseudohessian primary, Namics budget semantics. A wild first
             # step can kill the propagator (full underflow raises
             # FloatingPointError in compute_phi); treat that as a failed stage
@@ -2526,18 +3016,42 @@ class System:
                     x, err, ok = xp, errp, okp
             except FloatingPointError:
                 pass
+        if (not ok and sized and not dense_ran
+                and n <= _DENSE_NEWTON_MAX_VARS):
+            # (0a) sized-system rescue: dense FD-Jacobian Newton from the
+            # ORIGINAL guess (the same lesson as stage (2) below: a stalled
+            # stage drifts out of the basin), with the stall iterate as an
+            # alternative start that is taken only when it is much better.
+            if verbose:
+                print(f"    pseudohessian stalled at max|g| = {err:.2e} on "
+                      f"a sized (seg_size) system; dense Newton rescue")
+            dense_ran = True
+            try:
+                xd, itd, errd, okd = self._solve_dense_newton(
+                    x0, tolerance, iterationlimit, deltamax, verbose,
+                    x_alt=x if np.isfinite(err) else None)
+                it += itd
+                if okd or errd < err:
+                    x, err, ok = xd, errd, okd
+            except (FloatingPointError, np.linalg.LinAlgError):
+                pass                          # keep the best iterate so far
         if not ok:
             # (1) Anderson(+warmup on cold starts): the fallback -- and the
-            # primary for large n_var or non-default methods.
+            # primary for large n_var or `method : anderson`.
             if ph_primary and verbose:
                 print(f"    pseudohessian stalled at max|g| = {err:.2e}; "
                       f"Anderson fallback")
-            xa, ita, erra, oka = self._solve_anderson(
-                x0, tolerance, iterationlimit, deltamax, m_anderson, warmup,
-                verbose)
-            it += ita
-            if oka or erra < err:
-                x, err, ok = xa, erra, oka
+            # a propagator death (FloatingPointError) falls through to the
+            # stages below like everywhere else in the cascade
+            try:
+                xa, ita, erra, oka = self._solve_anderson(
+                    x0, tolerance, iterationlimit, deltamax, m_anderson,
+                    warmup, verbose)
+                it += ita
+                if oka or erra < err:
+                    x, err, ok = xa, erra, oka
+            except FloatingPointError:
+                pass                          # keep the best iterate so far
         if not ok and n <= self.NEWTON_MAX_VARS:
             # (2) extended-budget pseudohessian from the ORIGINAL guess (the
             # warm-start solution, or cold) -- it is a better basin than the
@@ -2588,15 +3102,21 @@ class System:
         # sync all observables (phi, alpha, GN, ...) to the returned x
         g = self.residual(x)
         self.iterations, self.residual_norm = it, err
-        self._last_u = self.unpack(x)
+        self._last_u = self.unpack(x) / self._it_q[:, None]   # per-site w
         progress.clear()
         if ok:
             self._check_bulk_signs()
             self._audit_solution(g)
         if not ok:
+            advice = "try a smaller deltamax"
+            if sized and jfnk_pc is None:
+                advice += ("; on this sized (seg_size) system first try "
+                           + _sized_solver_fix(
+                               explicit_jfnk, offer_newton=not dense_ran
+                               and n <= _DENSE_NEWTON_MAX_VARS))
             raise RuntimeError(
                 f"no convergence in {it} iterations (max|g| = {err:.2e}); "
-                f"try a smaller deltamax")
+                f"{advice}")
         return x, it, err
 
     def _check_bulk_signs(self):
@@ -2716,11 +3236,17 @@ class System:
                     "converged, but density was lost inside the "
                     "composition law, so every observable of this state "
                     "is wrong. " + cause, MassAccountingError)
+            if m.poly:
+                # polydisperse molecules are checked on theta only: their
+                # per-type split is field-dependent when floating
+                continue
             counts = {}
             for s in m.seq:
                 counts[s.name] = counts.get(s.name, 0) + 1
             for mon, cnt in counts.items():
-                want = m.theta * cnt / m.N
+                # the type's VOLUME share (count x v / Q; count / N when
+                # no segment is sized)
+                want = m.theta * cnt * self.segments[mon].size / m.Q
                 prof = m.phi_per_seg.get(mon)
                 got = 0.0 if prof is None else float(lat.weighted_sum(prof))
                 if not abs(got - want) <= tol:
@@ -2757,7 +3283,7 @@ class System:
                 "Please report the input")
         if self.charged and self.neutralizer is not None:
             terms = [self.phibulk_seg.get(s.name, 0.0) * s.mean_valence()
-                     for s in self.it_segs]
+                     / s.size for s in self.it_segs]
             qb = float(sum(terms))
             scale = float(sum(abs(t) for t in terms))
             if not abs(qb) <= BULK_AUDIT_TOL * scale + 1e-15:
@@ -2868,7 +3394,10 @@ class System:
             pt = pt + s.phi
         pt, k = pt[free], self.ksam[free]
         with np.errstate(divide="ignore", invalid="ignore"):
-            dev = np.where(pt > 0, k * np.abs(1.0 / pt - 1.0), np.inf)
+            # (the species rows carry the segment volume v, so the bound
+            # holds for the smallest v)
+            dev = np.where(pt > 0, k * float(self._it_q.min())
+                           * np.abs(1.0 / pt - 1.0), np.inf)
         bound = 2.0 * float(np.max(np.abs(g_sp))) + 1e-12
         if np.all(dev <= bound):         # (a NaN density fails here too)
             return
@@ -2879,7 +3408,7 @@ class System:
             f"the molecule densities (+ frozen) sum to {pt[j]:.12g} at free "
             f"site {site} (flat index), not 1; the converged residual "
             f"(max|g| = {float(np.max(np.abs(g_sp))):.2e}) allows at most "
-            f"|1/phi_T - 1| = {bound / k[j]:.2e} there. "
+            f"|1/phi_T - 1| = {bound / (k[j] * self._it_q.min()):.2e} there. "
             "The molecule-level densities (what the .pro and every "
             "thermodynamic sum read) disagree with the segment densities "
             "the residual iterated on. Please report the input")
@@ -3024,6 +3553,29 @@ class System:
                 x = x - delta * gc
         progress.clear()
         return x_best, it, best_err, False
+
+    def _solve_dense_newton(self, x0, tolerance, iterationlimit, deltamax,
+                            verbose, x_alt=None):
+        """Dense finite-difference-Jacobian Levenberg-Marquardt Newton
+        (densenewton.py): `method : newton` and the sized-system rescue.
+        Newton steps cost n_var + 1 residual evaluations each, warmup steps
+        one: separate budgets (DENSE_NEWTON_MAXIT Newton steps after up to
+        max(3000, iterationlimit) damped-Picard warmup steps). Above the
+        FD-Jacobian cap (densenewton.DENSE_MAX_VARS) nothing runs. Returns
+        (x, iterations, max|g|, converged)."""
+        from . import densenewton
+        n = self.n_var()
+        if n > _DENSE_NEWTON_MAX_VARS:
+            if verbose:
+                print(f"    dense Newton skipped: {n} variables exceed the "
+                      f"FD-Jacobian cap {_DENSE_NEWTON_MAX_VARS} (use "
+                      f"method : jfnk)")
+            return (np.zeros(n) if x0 is None else np.array(x0, float),
+                    0, np.inf, False)
+        return densenewton.solve_dense_newton(
+            self.residual, np.zeros(n) if x0 is None else x0, tolerance,
+            maxit=DENSE_NEWTON_MAXIT, deltamax=deltamax, verbose=verbose,
+            warm_maxit=max(3000, int(iterationlimit)), x_alt=x_alt)
 
     def _newton_polish(self, x, tolerance, maxit=30, verbose=False):
         """Last cascade stage: plain Newton steps from a NEAR-converged

@@ -1,0 +1,85 @@
+// Local species-block JFNK preconditioner (`newton : jfnk_precond : local`,
+// 5 Oct 2026). Right-preconditions the Krylov solves of the jfnk/jfnk-warm
+// stages with the per-site species Jacobian block (System._local_precond);
+// it changes the solver PATH, never the root. Motivated by a brush in a
+// DMSO/CDCl3 mixture (two solvents at v = 0.074, per-site chi up to 26):
+// unpreconditioned GMRES took 200-550 matvecs per Newton step and a size
+// ramp step failed outright; preconditioned, the full 231-start workflow
+// runs in ~2 min. This test: a collapsed two-population brush in two
+// sized solvents, cold solve at full size, then a warm size ramp
+// (jfnk-warm + local preconditioner) to s = 0.6. Verified at creation:
+// the rows equal the same file WITHOUT the jfnk_precond line to the solver
+// tolerance (max rel 3e-6), so the reference doubles as the root check.
+// The size ramp s = 1 - 0.4 L, L = 0, 0.25, ..., 1, with chi_T = 0.375/s^3
+// and chi_M = 1.9/s^3 per site, is written out per start (the same values,
+// to the last digit, as the alias-expression form of the development
+// version).
+lat : flat : gradients : 1
+lat : flat : n_layers : 60
+lat : flat : geometry : planar
+lat : flat : lattice_type : hexagonal
+lat : flat : lowerbound : surface
+lat : flat : upperbound : mirror
+mon : Surf : freedom : frozen
+mon : Surf : frozen_range : lowerbound
+mon : X : freedom : pinned
+mon : X : pinned_range : 1;1
+mon : A : freedom : free
+mon : T : freedom : free
+mon : M : freedom : free
+mon : T : seg_size : 1
+mon : M : seg_size : 1
+mon : A : chi_T : 0.375
+mon : X : chi_T : 0.375
+mon : A : chi_M : 1.9
+mon : X : chi_M : 1.9
+mol : tol : composition : (T)1
+mol : tol : freedom : free
+mol : tol : phibulk : 0.2
+mol : me : composition : (M)1
+mol : me : freedom : solvent
+mol : poly1 : freedom : restricted
+mol : poly1 : composition : (X)1(A)10
+mol : poly1 : theta : 2.0
+mol : poly2 : freedom : restricted
+mol : poly2 : composition : (X)1(A)60
+mol : poly2 : theta : 6.0
+newton : isaac : tolerance : 1e-7
+newton : isaac : iterationlimit : 3000
+newton : isaac : method : jfnk-warm
+newton : isaac : jfnk_precond : local
+output : kal : append : false
+kal : sys : noname : free_energy
+kal : sys : noname : grand_potential
+kal : mol : poly2 : mu
+output : pro : append : false
+pro : mol : * : phi
+start
+mon : T : seg_size : 0.9
+mon : M : seg_size : 0.9
+mon : A : chi_T : 0.51440329218107
+mon : X : chi_T : 0.51440329218107
+mon : A : chi_M : 2.6063100137174207
+mon : X : chi_M : 2.6063100137174207
+start
+mon : T : seg_size : 0.8
+mon : M : seg_size : 0.8
+mon : A : chi_T : 0.7324218749999998
+mon : X : chi_T : 0.7324218749999998
+mon : A : chi_M : 3.710937499999999
+mon : X : chi_M : 3.710937499999999
+start
+mon : T : seg_size : 0.7
+mon : M : seg_size : 0.7
+mon : A : chi_T : 1.0932944606413997
+mon : X : chi_T : 1.0932944606413997
+mon : A : chi_M : 5.539358600583092
+mon : X : chi_M : 5.539358600583092
+start
+mon : T : seg_size : 0.6
+mon : M : seg_size : 0.6
+mon : A : chi_T : 1.7361111111111114
+mon : X : chi_T : 1.7361111111111114
+mon : A : chi_M : 8.796296296296298
+mon : X : chi_M : 8.796296296296298
+start

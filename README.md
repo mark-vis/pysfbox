@@ -107,6 +107,43 @@ byte for byte. Details: REFERENCE.md, "The `.sfbz` container"; module
   `@dend(X,(A)200(G)1,5)`, combs `@comb((B)10;B,(A)25,(B)9,100;(B)1)`, and
   group-repeat sugar `(C)12((O)1(C)2)5(O)1`, on any 1-gradient geometry;
   `freedom` free (`phibulk`), restricted (`n` or `theta`), solvent.
+- **Polydispersity** (PySFBox extension): `mol : X : dispersity : 1.3`
+  distributes the length of a linear chain's largest block and solves the
+  whole length distribution in ONE forward + ONE backward pass (cost
+  independent of the distribution width), on any 1-gradient geometry.
+  Distributions `schulz_zimm` (default), `lognormal`, `normal`, `poisson`,
+  `flory` (`mol : X : distribution`), with an optional fixed prefix (a
+  pinned graft segment) and a single terminal segment, e.g.
+  `(X)1(A)20(end)1`. All three amount modes: grafted restricted brushes,
+  θ-specified floating restricted chains (implied per-length bulk), and
+  free chains (`phibulk`). Validated against explicit per-length
+  enumeration to ~1e-13 and against the compiled Namics with the lengths
+  enumerated as separate molecules. Outputs: realized moments
+  `Mn`/`Mw`/`Mz`/`PDI` and the system/bulk sides `Mn_sys`, `Mw_bulk`, … on
+  `kal : mol`, per-length profiles `pro : mol : X : phi-<n>`, and the
+  distribution itself as a `.dist` file (`dist : mol : X : f`). F, Ω and μ
+  are the exact length-mixture values (a free polydisperse molecule's own
+  μ/n/GN and F print NiN with a note). Details: REFERENCE.md,
+  "Polydispersity"; examples `tests/poly_*.in`.
+- **Variable segment size** (PySFBox extension): `mon : X : seg_size : l |
+  b | <real>` gives a segment the linear size s (`b` = 1, the default;
+  `l` = b/fjc; a number in units of b) and so the volume v = s³ — small
+  solvents, small ions, monomeric displacers. A particle couples to the
+  packing and Born fields in proportion to its volume, to the electrostatic
+  potential through its charge, and is counted by volume (n = θ/Q, Q the
+  summed segment volumes), with the exact sized Flory–Huggins F, μ and Ω.
+  Single-segment molecules on any geometry and lattice; mixed-size LINEAR
+  chains (per-bond stencils) on planar `hexagonal` 1-gradient lattices.
+  **χ is per b³ of contact**: a size-v particle with `chi_X : c`
+  contributes v·c per particle, so χ = ½ per solvent molecule is
+  `chi_X : 0.5/v`. Validated by the sized-FH closed forms, dF/dθ,
+  Legendre closure, the sized-FH binodal of a v = 8 / v = 1 monomer pair,
+  and an independent brute-force propagator (`tests/varsize_anchors.py`);
+  details: REFERENCE.md, "Variable segment size"; examples
+  `tests/varsize_*.in`. Collapsed brushes in small poor solvents stall the
+  pseudohessian; the solver cascade then runs a dense Newton rescue
+  automatically, and `method : jfnk-warm` with `jfnk_precond : local`
+  carries size and composition ramps (see **Solver** below).
 - **search / super-iteration**: `var : mol-X : search : theta` (or `n` /
   `phibulk`) paired with a target — `var : sys-NN : grand_potential : 0`,
   `... : free_energy : V`, or `var : mol-Y : mu / theta / n / phibulk : V` —
@@ -186,14 +223,24 @@ byte for byte. Details: REFERENCE.md, "The `.sfbz` container"; module
   `membrane_torus` raise a clear message.
 - **Solver**: the Namics pseudohessian quasi-Newton (a licensed Python
   translation of `sfnewton.cpp`) as primary, with Anderson-accelerated
-  Picard and two rescue stages as fallbacks (reads `newton : ... :
+  Picard and rescue stages as fallbacks (reads `newton : ... :
   tolerance / iterationlimit / deltamax / m / method`; the Namics `method`
   choices `pseudohessian` / `DIIS` / `Picard` / `LBFGS` / `hessian` map onto
   this cascade — `hessian` is the Namics full-Hessian mode, recomputing a
   finite-difference Hessian every iteration). Propagators are renormalised
   with log-domain bookkeeping, so long or strongly adsorbing chains cannot
   overflow. Large 2D/3D grids (beyond the dense pseudohessian) are handled
-  by the Anderson stage.
+  by the Anderson stage. Opt-in root finders (PySFBox extensions, pure
+  NumPy, always backed by the cascade): `method : newton` (dense
+  finite-difference-Jacobian Levenberg–Marquardt Newton, `densenewton.py`;
+  also the automatic rescue stage for `seg_size` systems), `method : jfnk`
+  (matrix-free Jacobian-free Newton–Krylov, `newtonkrylov.py`, any size)
+  and `method : jfnk-warm` (JFNK on warm continuation solves only: later
+  starts, scan steps, search probes), with `jfnk_maxit`, `jfnk_precond :
+  local`, `krylov_tol` and `krylov_restart`; they do not branch-follow like
+  the pseudohessian, so they are opt-in. `var : ... : extrapolate : false`
+  switches off a scan's secant predictor, where it seeds worse than the
+  previous solution (an interface moving through the lattice).
 - **Output**: `.kal` (header + one row per calculation/var step, `%.16e`)
   and `.pro` (x at half-integer layers + `%.20g` columns), with Namics file
   numbering. Unknown output properties print `NiN` plus a warning — exactly
@@ -205,10 +252,10 @@ byte for byte. Details: REFERENCE.md, "The `.sfbz` container"; module
   `sys : NN : X : F-water-Na-Cl`, as in Namics), iterations, residual; `lat`
   n_layers / volume; `mol` theta, theta_exc, phibulk, Mu/mu (chemical
   potential), mu-STATE, n, N, chainlength, GN, phiM, phiMax, phiMin,
-  `<alias>-value`; `mon` theta, theta_exc, phibulk, chi_X,
+  Mn/Mw/Mz/PDI (+ `_sys`/`_bulk`), `<alias>-value`; `mon` theta, theta_exc, phibulk, chi_X,
   1st_M_phi_z, 2nd_M_phi_z, RMS, fluctuations, and per-state
   alphabulk_S / valence_S / phibulk_S / theta_S / theta_exc_S. Profiles
-  (`pro`): `mol : X : phi`, `mon : X : phi`, `mon : X : u`,
+  (`pro`): `mol : X : phi`, `mol : X : phi-<n>`, `mon : X : phi`, `mon : X : u`,
   `mon : X : phi-S / alpha-S / u-S`, `sys : X : alpha / psi / q`.
 
 ## Beyond this release
@@ -222,8 +269,9 @@ architectures, initial-guess files, and mesodyn/cleng/teng/micro/bate calculatio
 The **one-gradient** path (planar / cylindrical / spherical, including
 `FJC_choices` refinement) covers the full feature set above. The **two- and
 three-gradient** lattices — 2D flat, 2D cylindrical (r,z), 3D flat, as in
-Namics — currently cover neutral linear chains on `simple_cubic`; charged and
-branched systems there need `gradients : 1`. Curved fixed-potential
+Namics — currently cover neutral linear chains on `simple_cubic`; charged,
+branched and polydisperse systems, and chains of mixed segment sizes, there
+need `gradients : 1`. Curved fixed-potential
 electrodes, and fixed-potential electrodes at `FJC_choices > 3`, raise.
 For weak charges, unbalanced reactions and states on frozen monomers are
 rejected (the latter also in Namics).
@@ -238,10 +286,12 @@ roadmap for extensions:
 | `inputreader.py` | input parsing, alias, var | `input.cpp` |
 | `lattice.py` | 1-gradient geometry, ghost layers, site averages, moments | `lattice.cpp`, `LGrad1.cpp` |
 | `latticend.py` | 2- and 3-gradient finite-volume lattice | `LGrad2.cpp`, `LGrad3.cpp` |
-| `model.py` | segments, molecules (linear + branched trees), renormalised propagators | `segment.cpp`, `molecule.cpp`, `mol_linear.cpp`, `mol_branched.cpp`, `mol_comb.cpp`, `mol_dendrimer.cpp` |
+| `model.py` | segments (incl. `seg_size`), molecules (linear + branched trees), renormalised propagators (per-bond stencils of mixed-size chains), one-pass polydispersity | `segment.cpp`, `molecule.cpp`, `mol_linear.cpp`, `mol_branched.cpp`, `mol_comb.cpp`, `mol_dendrimer.cpp` |
 | `reactions.py` | internal states, reactions, bulk ionisation solve | `state.cpp`, `reaction.cpp` |
 | `system.py` | residual, masks, observables, solver cascade, initial guesses | `system.cpp`, `solve_scf.cpp` |
 | `sfnewton.py` | pseudohessian quasi-Newton (licensed translation) | `sfnewton.cpp` |
+| `densenewton.py` | dense finite-difference-Jacobian Levenberg–Marquardt Newton (`method : newton`, sized-system rescue) | — |
+| `newtonkrylov.py` | matrix-free Jacobian-free Newton–Krylov with restarted GMRES (`method : jfnk` / `jfnk-warm`) | — |
 | `progress.py` | live one-line solver status on stderr (interactive terminals only) | — |
 | `parallel.py` | the `-j` process pool: Slurm/affinity-aware worker count, `spawn` workers with one BLAS thread each | — |
 | `output.py`, `runner.py` | .kal/.pro writers, start/var loops, search | `output.cpp`, `namics.cpp`, `variate.cpp` |
@@ -256,8 +306,9 @@ The primary solver IS the Namics quasi-Newton (pseudohessian): `sfnewton.py`
 is a faithful, licensed Python translation of `sfnewton.cpp`, run from the
 warm-start guess with Namics-like iteration counts. Anderson-accelerated
 Picard (with a damped-Picard warmup on cold starts) is the fallback, plus
-two rescue stages (extended-budget pseudohessian, one-shot full-Hessian
-anchor) for the stiffest cases. This converges the entire shipped
+rescue stages (extended-budget pseudohessian, one-shot full-Hessian
+anchor, a Newton polish of near-converged stalls, and a dense Newton for
+systems with `seg_size` segments) for the stiffest cases. This converges the entire shipped
 validation set, including the extreme corner — very strong adsorption of very long
 chains (the shipped `homopolymer_adsorption.in`, N = 10000, chi_Si = -6)
 converges via the extended rescue and matches the compiled Namics exactly.

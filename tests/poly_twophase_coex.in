@@ -1,0 +1,46 @@
+// POLYDISPERSE phase former in a two-phase box: the grand-potential
+// density books the translational term PER CHAIN LENGTH (6 Oct 2026,
+// found by a collaborator). polA (Schulz-Zimm, PDI 1.5) fractionates --
+// its short chains partition into the B-rich phase -- so the single-Nn
+// form -(phi - phibulk)/Nn left the two plateaus of the
+// grand_potential_density profile off coexistence (a difference of
+// -6.3e-4) and the interfacial tension 19 % too high. Booked per length,
+// the plateaus agree to ~1e-12. A WIDE interface (weak chi_AB) on
+// purpose: a sharp asymmetric interface is lattice-pinned and keeps a
+// small omega mismatch (~1e-5) that is not bookkeeping. VALIDATED
+// (tests/poly_omega_density.py): chain_density = sum_n phi_n/n vs
+// per-length enumeration at ~1e-15, per-length exchange equilibrium
+// between the plateaus, plateau equality. (The development tree's copy of
+// this input also writes its coexistence columns omega_lower/upper,
+// gamma_coex and phi_lower/upper; the profile carries the same check.)
+lat : flat : geometry : flat
+lat : flat : n_layers : 200
+lat : flat : lowerbound : mirror
+lat : flat : upperbound : mirror
+lat : flat : lattice_type : simple_cubic
+mon : S : freedom : free
+mon : A : freedom : free
+mon : B : freedom : pinned
+mon : B : pinned_range : 101;200
+mon : A : chi_S : 0.3
+mon : B : chi_S : 0.3
+mon : A : chi_B : 0.08
+mol : solvent : composition : (S)1
+mol : solvent : freedom : solvent
+mol : polA : composition : (A)100
+mol : polA : freedom : restricted
+mol : polA : theta : 50
+mol : polA : dispersity : 1.5
+mol : polA : distribution : schulz_zimm
+mol : polB : composition : (B)100
+mol : polB : freedom : restricted
+mol : polB : theta : 50
+newton : NN : tolerance : 1e-10
+kal : sys : NN : grand_potential
+kal : mol : polA : mu
+kal : mol : polB : mu
+pro : sys : NN : grand_potential_density
+pro : mol : polA : phi
+start
+mon : B : freedom : free
+start

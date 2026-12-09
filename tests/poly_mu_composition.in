@@ -1,0 +1,51 @@
+// GUARD for review fix #28 (6 Oct 2026; review 27 Oct 2026,
+// finding #31): a polydisperse molecule's chemical potential and the
+// intramolecular chi reference of the free energy are built on the
+// REALIZED composition (Molecule.poly_composition: the length-averaged
+// segment fractions plus the pair-moment excess cov), not on the declared
+// blocks. Reverting it left all 15 polydisperse suite inputs green
+// (poly_twophase_coex moved by 8.1e-5 < RTOL), so this ONE start makes
+// both halves visible: a restricted floating (E)1(A)40 at a wall,
+// Schulz-Zimm PDI 2.0 (the 6*Mn+60 window clips the distribution, so the
+// realized Nn differs from the declared one), with chi_EA != 0 so the
+// intramolecular term is nonzero. Measured at creation (28 Oct 2026),
+// System._mol_fractions monkeypatched back:
+//   full pre-#28 rule (declared blocks, cov None): mu -25.80306 vs
+//     -25.56966 (9.1e-3 rel, ~90x RTOL), F -1.943380 vs -1.940588
+//     (1.4e-3, ~14x);
+//   pair moment dropped only (cov None): mu 1.8e-3 rel, F 1.7e-3 rel.
+// Both mutants FAIL run_tests. The identities themselves (Legendre,
+// per-length enumeration) are tests/poly_thermo_identities.py.
+// No Namics oracle (polydispersity is a PySFBox extension).
+lat : NN : n_layers : 60
+lat : NN : geometry : planar
+lat : NN : lowerbound : surface
+
+mon : S : freedom : frozen
+mon : S : frozen_range : lowerbound
+mon : E : freedom : free
+mon : E : chi_S : -0.5
+mon : E : chi_A : 1.0
+mon : A : freedom : free
+mon : A : chi_S : -1.5
+mon : A : chi_W : 0.6
+mon : W : freedom : free
+
+mol : pol : composition : (E)1(A)40
+mol : pol : freedom : restricted
+mol : pol : theta : 3.0
+mol : pol : dispersity : 2.0
+mol : pol : distribution : schulz_zimm
+mol : W : composition : (W)1
+mol : W : freedom : solvent
+
+newton : n : tolerance : 1e-9
+
+output : kal : append : false
+kal : mol : pol : theta
+kal : mol : pol : Mn
+kal : mol : pol : mu
+kal : mol : W : mu
+kal : sys : NN : free_energy
+kal : sys : NN : grand_potential
+start

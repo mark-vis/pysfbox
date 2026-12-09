@@ -1,0 +1,52 @@
+// Length-distribution OUTPUTS regression (PySFBox extensions, 21 Jul 2026):
+// the poly_brush system (Schulz-Zimm block PDI 1.5, number-average block
+// length 50, X-grafted) with
+//   kal : mol : brush : Mn / Mw / Mz / PDI  -- REALIZED whole-chain moments
+//     from the actual discrete distribution (declared block Mn = 50 ->
+//     whole-chain Mn = 51 with the X prefix; whole-chain PDI < declared
+//     1.5 because the fixed prefix narrows the relative width), and
+//   output : dist + dist : mol : brush : f  -- the full distribution file
+//     (columns N, number fraction, weight fraction; .pro-style numbering).
+// The kal moments are analytic properties of the input distribution (the
+// declared Mn is the SZ number average by construction; verified against
+// direct summation), independent of the SCF solution.
+
+lat : flat : n_layers : 60
+lat : flat : geometry : flat
+lat : flat : lattice_type : hexagonal
+lat : flat : lowerbound : surface
+lat : flat : upperbound : mirror
+
+mon : S : freedom : frozen
+mon : S : frozen_range : lowerbound
+mon : W : freedom : free
+mon : A : freedom : free
+mon : X : freedom : pinned
+mon : X : pinned_range : firstlayer
+
+mon : A : chi_W : 0.5
+
+mol : brush : composition : (X)1(A)50
+mol : brush : freedom : restricted
+mol : brush : theta : 5
+mol : brush : dispersity : 1.5
+
+mol : water : freedom : solvent
+mol : water : composition : (W)1
+
+newton : isaac : method : pseudohessian
+newton : isaac : tolerance : 1e-8
+newton : isaac : iterationlimit : 10000
+
+output : kal : append : false
+kal : mol : brush : Mn
+kal : mol : brush : Mw
+kal : mol : brush : Mz
+kal : mol : brush : PDI
+kal : mol : brush : theta
+kal : mon : A : theta
+
+output : dist : append : false
+dist : mol : brush : f
+
+start

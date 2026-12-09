@@ -1,0 +1,68 @@
+// Two GRAFTED polydisperse populations on one surface (bimodal brush in a
+// binary solvent, hexagonal lattice): a short population (X)1(A)20(end)1,
+// Schulz-Zimm dispersity 1.1, carrying a distinct end segment after the
+// distributed block, and a long one (X)1(A)250 at dispersity 1.3; both
+// theta-specified and pinned through X. Guards the configuration together:
+// two one-pass populations sharing the pinned mon, the terminal-segment
+// branch of the one-pass, the exact effective GN of each population in
+// mu/F, the per-length profile phi-<n>, and the .dist output.
+// Identical (byte for byte) to the development tree at creation
+// (9 Dec 2026). No Namics oracle (polydispersity is a PySFBox extension).
+lat : flat : gradients : 1
+lat : flat : n_layers : 300
+lat : flat : geometry : planar
+lat : flat : lattice_type : hexagonal
+lat : flat : lowerbound : surface
+lat : flat : upperbound : mirror
+mon : Surf : freedom : frozen
+mon : Surf : frozen_range : lowerbound
+mon : X : freedom : pinned
+mon : X : pinned_range : 1;1
+mon : A : freedom : free
+mon : end : freedom : free
+mon : tol : freedom : free
+mon : me : freedom : free
+mon : A : chi_tol : 0.3
+mon : X : chi_tol : 0.3
+mon : A : chi_me : 1.2
+mon : X : chi_me : 1.2
+mon : tol : chi_me : 1.2
+mon : end : chi_A : 0.7
+mon : tol : chi_Surf : -1.0
+mol : toluene : composition : (tol)1
+mol : toluene : freedom : free
+mol : toluene : phibulk : 0.5
+mol : methanol : composition : (me)1
+mol : methanol : freedom : solvent
+mol : short : composition : (X)1(A)20(end)1
+mol : short : freedom : restricted
+mol : short : theta : 2.0
+mol : short : dispersity : 1.1
+mol : long : composition : (X)1(A)250
+mol : long : freedom : restricted
+mol : long : theta : 6.0
+mol : long : dispersity : 1.3
+newton : isaac : tolerance : 1e-8
+newton : isaac : iterationlimit : 5000
+output : kal : append : false
+kal : mol : short : theta
+kal : mol : short : Mn
+kal : mol : short : PDI
+kal : mol : short : mu
+kal : mol : long : theta
+kal : mol : long : Mn
+kal : mol : long : PDI
+kal : mol : long : mu
+kal : mol : toluene : theta_exc
+kal : mol : methanol : mu
+kal : sys : NN : free_energy
+kal : sys : NN : grand_potential
+output : pro : append : false
+pro : mol : short : phi
+pro : mol : long : phi
+pro : mon : end : phi
+pro : mon : tol : phi
+pro : mol : long : phi-100
+output : dist : append : false
+dist : mol : short : f
+start

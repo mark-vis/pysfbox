@@ -27,7 +27,14 @@ snap, [F44] alphabulk anchors, [F25] the range keyword follows the freedom,
 (newton/sys substitution, the unparseable-newton-value warning); [E] a
 fixed-potential electrode on a refined lattice is refused at build, not
 as an 'interior electrode' at the first residual (28 Oct 2026); [O] two
-frozen segments whose interior frozen_range values overlap (11 Nov 2026).
+frozen segments whose interior frozen_range values overlap (11 Nov 2026);
+[P] polydispersity (synced from pysfbox-dev, 9 Dec 2026): the scope gates
+of `dispersity`/`distribution`/`tail_tolerance`, critical_ratio on a
+polydisperse delta molecule, and the mean-only distributions keeping the
+declared block Mn on a cut support (dev audit MOD-1); [S] seg_size (synced
+from pysfbox-dev, 9 Dec 2026): keyword values and the mixed-size chain
+gates (branched, polydisperse, curved, simple_cubic, N-D, the bond-span
+window).
 """
 import contextlib
 import io
@@ -1166,6 +1173,187 @@ except NotImplementedError as e:
     check("a two-layer electrode (1;2) is refused as a multi-layer block",
           "multi-layer" in str(e), str(e))
 
+print("[P] polydispersity: scope gates and keyword values")
+raises("dispersity < 1", sub(WALL, "mol : pol : phibulk : 0.02",
+       "mol : pol : phibulk : 0.02\nmol : pol : dispersity : 0.8"),
+       ValueError, ["dispersity", "must be >= 1"])
+raises("unknown distribution", sub(WALL, "mol : pol : phibulk : 0.02",
+       "mol : pol : phibulk : 0.02\nmol : pol : distribution : gamma"),
+       ValueError, ["distribution 'gamma' not known"])
+raises("tail_tolerance outside (0, 1)", sub(WALL, "mol : pol : phibulk : 0.02",
+       "mol : pol : phibulk : 0.02\nmol : pol : dispersity : 1.5\n"
+       "mol : pol : tail_tolerance : 2"),
+       ValueError, ["tail_tolerance", "strictly"])
+raises("dispersity on a branched molecule",
+       sub(sub(WALL, "composition : (A)25", "composition : (A)10[(A)5](A)10"),
+           "mol : pol : phibulk : 0.02",
+           "mol : pol : phibulk : 0.02\nmol : pol : dispersity : 1.3"),
+       NotImplementedError, ["branched"])
+raises("dispersity with a multi-segment tail",
+       sub(sub(WALL, "composition : (A)25", "composition : (A)25(W)2"),
+           "mol : pol : phibulk : 0.02",
+           "mol : pol : phibulk : 0.02\nmol : pol : dispersity : 1.3"),
+       NotImplementedError, ["multi-segment tail"])
+raises("dispersity on the solvent", sub(sub(WALL,
+       "mol : water : freedom : solvent",
+       "mol : water : freedom : solvent\nmol : water : dispersity : 1.3"),
+       "composition : (W)1", "composition : (W)5"),
+       NotImplementedError, ["polydispersity is supported for"])
+raises("dispersity on a 2-gradient lattice", """
+lat : flat : gradients : 2
+lat : flat : n_layers_x : 6
+lat : flat : n_layers_y : 10
+lat : flat : lowerbound_x : periodic
+lat : flat : upperbound_x : periodic
+mon : A : freedom : free
+mon : W : freedom : free
+mol : pol : composition : (A)10
+mol : pol : freedom : free
+mol : pol : phibulk : 0.02
+mol : pol : dispersity : 1.3
+mol : water : composition : (W)1
+mol : water : freedom : solvent
+""", NotImplementedError, ["2-gradient", "gradients : 1"])
+builds("dispersity 1.3 on a free homopolymer", sub(WALL,
+       "mol : pol : phibulk : 0.02",
+       "mol : pol : phibulk : 0.02\nmol : pol : dispersity : 1.3"))
+out = io.StringIO()
+with contextlib.redirect_stdout(out):
+    System(read_input(write(sub(WALL, "mol : pol : phibulk : 0.02",
+                                "mol : pol : phibulk : 0.02\n"
+                                "mol : pol : distribution : flory\n"
+                                "mol : pol : dispersity : 1.3")))[-1])
+check("flory with a declared dispersity: warned and ignored",
+      "DETERMINED dispersity" in out.getvalue(), out.getvalue())
+DELTA = """
+lat : flat : n_layers : 40
+lat : flat : geometry : planar
+mon : A : freedom : free
+mon : B : freedom : free
+mon : A : chi_B : 0.3
+mol : A : composition : (A)100
+mol : A : freedom : restricted
+mol : A : theta : 10
+mol : B : composition : (B)10
+mol : B : freedom : solvent
+sys : NN : constraint : delta
+sys : NN : delta_molecules : A;B
+sys : NN : delta_range : (20)
+sys : NN : phi_ratio : critical_ratio
+"""
+raises("critical_ratio with a polydisperse delta molecule",
+       DELTA + "mol : A : dispersity : 1.5\n", NotImplementedError,
+       ["POLYDISPERSE", "critical_ratio", "number"])
+builds("critical_ratio with monodisperse delta molecules", DELTA)
+# a mean-only distribution (flory, poisson) keeps the declared block Mn on a
+# cut support: the prefix-free spellings (A)10 / (A)10(X)1 realise the same
+# block Mn as (X)1(A)10
+POLY = """
+lat : flat : n_layers : 20
+lat : flat : geometry : planar
+lat : flat : lowerbound : mirror
+lat : flat : upperbound : mirror
+mon : W : freedom : free
+mon : A : freedom : free
+mon : X : freedom : free
+mol : water : composition : (W)1
+mol : water : freedom : solvent
+mol : p : composition : {comp}
+mol : p : freedom : free
+mol : p : phibulk : 0.01
+mol : p : distribution : {kind}
+"""
+for kind, mn in (("flory", 10), ("poisson", 10), ("poisson", 3)):
+    for comp, extra in ((f"(A){mn}", 0), (f"(A){mn}(X)1", 1),
+                        (f"(X)1(A){mn}", 1)):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            s_ = System(read_input(write(POLY.format(comp=comp,
+                                                     kind=kind)))[-1])
+        f_ = s_.molecules["p"].f
+        blk = float(np.dot(np.arange(len(f_)), f_)) - extra
+        check(f"{kind} {comp}: block Mn {blk:.5f} == declared {mn}",
+              abs(blk - mn) < 1e-3 * mn, f"{blk}")
+# the moment note is kind-agnostic: the prefix-free flory (A)10 is narrower
+# than the documented 2 - 1/Mn (the shortest block is 2) and says so
+out = io.StringIO()
+with contextlib.redirect_stdout(out):
+    System(read_input(write(POLY.format(comp="(A)10", kind="flory")))[-1])
+check("flory (A)10: the moment note names the PDI against flory on "
+      "lengths >= 1", "note: mol p: the flory distribution on whole block "
+      "lengths >= 2" in out.getvalue() and "1.9000" in out.getvalue(),
+      out.getvalue())
+
+print("[S] seg_size: keyword values and the mixed-size chain gates")
+MIX = """
+lat : flat : n_layers : 20
+lat : flat : geometry : planar
+lat : flat : lattice_type : hexagonal
+lat : flat : FJC_choices : 5
+mon : A : freedom : free
+mon : D : freedom : free
+mon : D : seg_size : 0.5
+mon : W : freedom : free
+mol : pol : composition : (A)3(D)4(A)3
+mol : pol : freedom : restricted
+mol : pol : theta : 2.0
+mol : water : composition : (W)1
+mol : water : freedom : solvent
+"""
+builds("mixed-size chain, planar hexagonal FJC_choices 5", MIX)
+raises("seg_size <= 0", sub(WALL, "mon : W : freedom : free",
+       "mon : W : freedom : free\nmon : W : seg_size : -0.5"),
+       ValueError, ["seg_size must be positive"])
+out = io.StringIO()
+with contextlib.redirect_stdout(out):
+    s_ = System(read_input(write(sub(WALL, "mon : S : freedom : frozen",
+                                     "mon : S : freedom : frozen\n"
+                                     "mon : S : seg_size : 0.5")))[-1])
+check("seg_size on a frozen segment: warned and ignored",
+      "FROZEN segment is ignored" in out.getvalue()
+      and s_.segments["S"].size == 1.0, out.getvalue())
+s_ = build(sub(WALL, "mon : W : freedom : free",
+               "mon : W : freedom : free\nmon : W : seg_size : 0.5"))
+check("sized solvent (seg_size 0.5): Q = v = 1/8",
+      s_.molecules["water"].Q == 0.125, str(s_.molecules["water"].Q))
+builds("sized single-segment solvent on a spherical lattice",
+       sub(sub(WALL, "geometry : planar", "geometry : spherical"),
+           "mon : W : freedom : free",
+           "mon : W : freedom : free\nmon : W : seg_size : 0.5"))
+raises("mixed sizes in a branched molecule",
+       sub(MIX, "(A)3(D)4(A)3", "(A)3[(D)2](A)3"),
+       NotImplementedError, ["BRANCHED or POLYDISPERSE"])
+raises("mixed sizes in a polydisperse molecule",
+       sub(sub(MIX, "(A)3(D)4(A)3", "(D)1(A)8"), "mol : pol : theta : 2.0",
+           "mol : pol : theta : 2.0\nmol : pol : dispersity : 1.3"),
+       NotImplementedError, ["BRANCHED or POLYDISPERSE"])
+raises("mixed sizes on a curved lattice",
+       sub(MIX, "geometry : planar", "geometry : cylindrical"),
+       NotImplementedError, ["planar-only"])
+raises("mixed sizes on the simple_cubic lattice",
+       sub(sub(MIX, "lattice_type : hexagonal", "lattice_type : simple_cubic"),
+           "FJC_choices : 5", "FJC_choices : 3"),
+       NotImplementedError, ["lattice_type : hexagonal"])
+raises("a bond the lattice cannot resolve (span < 1)",
+       sub(MIX, "FJC_choices : 5", "FJC_choices : 3"),
+       NotImplementedError, ["span", "FJC_choices >= 5"])
+raises("a chain segment larger than b (span > fjc)",
+       sub(MIX, "seg_size : 0.5", "seg_size : 1.5"),
+       NotImplementedError, ["span", "deeper ghost layer"])
+raises("mixed sizes on a 2-gradient lattice", """
+lat : flat : gradients : 2
+lat : flat : n_layers_x : 6
+lat : flat : n_layers_y : 10
+mon : A : freedom : free
+mon : D : freedom : free
+mon : D : seg_size : 0.5
+mon : W : freedom : free
+mol : pol : composition : (A)3(D)4(A)3
+mol : pol : freedom : restricted
+mol : pol : theta : 2.0
+mol : water : composition : (W)1
+mol : water : freedom : solvent
+""", NotImplementedError, ["gradients : 1"])
 print("[EJ] an engine other than numpy raises instead of falling back")
 for _e in ("cuda", "fast", "Fast"):
     try:

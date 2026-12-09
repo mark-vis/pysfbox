@@ -4,10 +4,10 @@ import os
 
 import numpy as np
 
-from .inputreader import (_copy, _suggest, get_blocks, last, read_input,
-                          set_value, substitute_aliases)
-from .output import (collect_kal, collect_pro, kal_path, pro_path,
-                     write_kal, write_pro)
+from .inputreader import (_copy, _suggest, get_blocks, last, parse_bool,
+                          read_input, set_value, substitute_aliases)
+from .output import (collect_kal, collect_pro, dist_path, kal_path, pro_path,
+                     write_dist, write_kal, write_pro)
 from .system import InputAuditError, System, _layer_count
 
 
@@ -19,6 +19,14 @@ def _reset_file_notes():
     every file whose numbers it qualifies."""
     from . import system
     system._WARN_NOTES.clear()
+    _reset_start_notes()
+
+
+def _reset_start_notes():
+    """Forget the once-per-START notes (system._START_NOTES), e.g. the
+    sized-system JFNK hint: once per start, not once per scan step."""
+    from . import system
+    system._START_NOTES.clear()
 
 
 def _reset_start_notes():
@@ -145,23 +153,82 @@ def _pro_write_bounds(settings):
     return False
 
 
+def _newton_range_error(name, key, value, need):
+    """The range check of a numeric newton key: out-of-range values used to
+    crash inside a solver stage (ZeroDivisionError, an empty np.stack) or
+    ran the whole cascade and advised a smaller deltamax for a state
+    converged to round-off."""
+    return ValueError(f"newton : {name} : {key} : {value:g} -- {need}")
+
+
 def _newton_options(settings):
     opts = {}
     for name, params in get_blocks(settings, "newton"):
         tol = _newton_num(settings, name, params, "tolerance")
         if tol is not None:
+            if not tol > 0.0:
+                raise _newton_range_error(
+                    name, "tolerance", tol, "must be positive (max|g| at "
+                    "which a solve counts as converged; default 1e-7)")
             opts["tolerance"] = tol
         ilim = _newton_num(settings, name, params, "iterationlimit")
         if ilim is not None:
+            if ilim != int(ilim) or ilim < 0:
+                raise _newton_range_error(
+                    name, "iterationlimit", ilim, "needs a whole number "
+                    ">= 0 (default 1000)")
             opts["iterationlimit"] = int(ilim)
         dmax = _newton_num(settings, name, params, "deltamax")
         if dmax is not None:
+            if not dmax > 0.0:
+                raise _newton_range_error(
+                    name, "deltamax", dmax, "must be positive (the "
+                    "solver's step cap; default 0.1)")
             opts["deltamax"] = dmax
         m = _newton_num(settings, name, params, "m")
         if m is not None:
+            if m != int(m) or m < 0:
+                raise _newton_range_error(
+                    name, "m", m, "needs a whole number >= 0 (Anderson "
+                    "history length; default 8)")
             opts["m_anderson"] = int(m)
+        jmx = _newton_num(settings, name, params, "jfnk_maxit")
+        if jmx is not None:
+            # explicit Newton-step budget for the JFNK stage, decoupled
+            # from iterationlimit (default max(60, iterationlimit // 20)):
+            # caps a stage you know is doomed
+            if jmx != int(jmx) or jmx < 1:
+                raise _newton_range_error(
+                    name, "jfnk_maxit", jmx, "needs a whole number >= 1 "
+                    "(JFNK Newton steps per stage; default max(60, "
+                    "iterationlimit / 20))")
+            opts["jfnk_maxit"] = int(jmx)
+        ktol = _newton_num(settings, name, params, "krylov_tol")
+        if ktol is not None:
+            # GMRES forcing term of the JFNK stage (default 0.1, 0.01 with
+            # jfnk_precond : local)
+            if not 0.0 < ktol < 1.0:
+                raise ValueError(f"newton : {name} : krylov_tol : {ktol} -- "
+                                 "must lie strictly between 0 and 1 (the "
+                                 "relative GMRES residual; default 0.1)")
+            opts["krylov_tol"] = float(ktol)
+        krst = _newton_num(settings, name, params, "krylov_restart")
+        if krst is not None:
+            # GMRES restart length of the JFNK stage (default
+            # min(150, max(30, n_var // 100)))
+            if krst != int(krst) or krst < 10:
+                raise ValueError(f"newton : {name} : krylov_restart : {krst}"
+                                 " -- needs a whole number >= 10 (default "
+                                 "min(150, max(30, n_var / 100)))")
+            opts["krylov_restart"] = int(krst)
+        jpc = substitute_aliases(last(params, "jfnk_precond"), settings)
+        if jpc is not None:
+            # right preconditioner of the JFNK Krylov solves: `local` = the
+            # per-site species-block Jacobian (System._local_precond)
+            opts["jfnk_precond"] = str(jpc).strip().lower()
         method = substitute_aliases(last(params, "method"), settings)
         if method:
+            key = method.replace("_", "-").lower()
             if method == "pseudohessian":
                 # the Namics default: pseudohessian quasi-Newton as primary
                 opts["method"] = "pseudohessian"
@@ -172,6 +239,27 @@ def _newton_options(settings):
                 # Anderson-family / alternative methods in Namics; PySFBox
                 # maps them onto its Anderson-accelerated Picard solver
                 opts["method"] = "anderson"
+            elif key in ("newton", "dense-newton", "fd-newton"):
+                # PySFBox extension (not in Namics): dense finite-difference
+                # Jacobian Newton with Levenberg-Marquardt damping (pure
+                # NumPy, densenewton.py). A root finder (no
+                # branch-following); it is also the automatic rescue stage
+                # for sized (seg_size) systems.
+                opts["method"] = "newton"
+            elif key in ("jfnk", "newton-krylov", "newtonkrylov"):
+                # PySFBox extension (not in Namics): matrix-free Jacobian-free
+                # Newton-Krylov as the PRIMARY solver (pure NumPy, superlinear).
+                # A root finder -> does NOT branch-follow; use the default
+                # cascade for multi-solution continuation scans.
+                opts["method"] = "jfnk"
+            elif key == "jfnk-warm":
+                # PySFBox extension: JFNK primary on WARM CONTINUATION solves
+                # only (later starts / scan steps / search probes); cold and
+                # first solves keep the branch-following pseudohessian.
+                # Measured 21-70 Newton steps where the pseudohessian ground
+                # 24-27k iterations on a stiff charged ladder, states
+                # verified identical.
+                opts["method"] = "jfnk-warm"
             else:
                 print(f"  note: newton method '{method}' unknown; using the "
                       "default solver cascade")
@@ -335,21 +423,23 @@ def _chi_partner_params(settings, key, name, prop):
     return out
 
 
-def _mol_length(settings, name):
-    """Segment count N of molecule `name` -- the factor Molecule uses to
-    link n and theta (theta = n*N, model.py). Read off a throw-away System
-    built from a copy of the settings, so it is exactly the Molecule's own
-    value (also for branched compositions). None when the molecule cannot
-    be built here."""
+def _mol_volume(settings, name):
+    """Molecular volume Q of molecule `name` -- the factor Molecule uses to
+    link n and theta (theta = n*Q, model.py): the segment count for an
+    unsized monodisperse chain (also branched), the summed seg_size volume
+    for a sized one, the realized Nn for a polydisperse one. Read off a
+    throw-away System built from a copy of the settings, so it is exactly
+    the Molecule's own value. None when the molecule cannot be built
+    here."""
     try:
-        return float(System(_copy(settings)).molecules[name].N)
+        return float(System(_copy(settings)).molecules[name].Q)
     except Exception:
         return None
 
 
 def _set_scan_value(settings, key, name, prop, v):
     """Write one scan value into the settings. A molecule's theta and n are
-    LINKED (theta = n*N, cf. Namics Molecule::UpdateVarInfo), and Molecule
+    LINKED (theta = n*Q, cf. Namics Molecule::UpdateVarInfo), and Molecule
     takes theta over n when both are present -- so a scan of n on a
     molecule that declares theta (or inherited it from an earlier start)
     used to rewrite n while the declared theta held every row at the same
@@ -528,15 +618,15 @@ def _var_plan(settings):
             # theta and n are linked: start from the declared OTHER one,
             # converted (Namics PutVarInfo starts from the current amount)
             other = last(block, "n" if prop == "theta" else "theta")
-            N = _mol_length(settings, name) if other is not None else None
-            if other is not None and N:
-                cur = (float(other) * N if prop == "theta"
-                       else float(other) / N)
+            Q = _mol_volume(settings, name) if other is not None else None
+            if other is not None and Q:
+                cur = (float(other) * Q if prop == "theta"
+                       else float(other) / Q)
             elif other is not None:
                 raise ValueError(
                     f"{where} : scan : {prop}: mol '{name}' declares the "
                     f"linked quantity instead; declare '{prop}' explicitly "
-                    "(its chain length could not be determined)")
+                    "(its molecular volume could not be determined)")
         if cur is None:
             # a chi given on the PARTNER's block is this pair's value too
             # (the table is symmetric): start the scan there, not at 0
@@ -673,16 +763,16 @@ def _search_start(settings, search):
     item, obj, prop = search
     molp = settings.get(("mol", obj), {})
     v = last(molp, prop)
-    if v is None and prop == "theta":          # theta implied by n*N
+    if v is None and prop == "theta":          # theta implied by n*Q
         n = last(molp, "n")
-        comp = last(molp, "composition")
-        if n is not None and comp is not None:
-            from .model import parse_composition
-            try:
-                N = sum(c for _, c in parse_composition(comp))
-                return float(n) * N
-            except Exception:
-                pass
+        if n is not None:
+            # the molecular volume Q (the segment count of an unsized
+            # chain, the summed seg_size of a sized one, the realized Nn
+            # of a polydisperse one), exactly like Molecule's own
+            # theta = n*Q default
+            Q = _mol_volume(settings, obj)
+            if Q:
+                return float(n) * Q
     if v is None:
         raise ValueError(
             f"var search: mol '{obj}' must declare an initial '{prop}' "
@@ -695,6 +785,16 @@ def _target_error(system, target):
     sign conventions (System::GetError / Molecule::GetError) so the
     false-position bracketing behaves the same. Returns (error, value)."""
     item, obj, prop, val = target
+    if system.free_poly_gated(item, obj, prop):
+        # F and a FREE polydisperse molecule's mu/n rest on the GN = 1
+        # placeholder (System.free_poly_gated)
+        raise NotImplementedError(
+            f"var target '{item} : {obj} : {prop}' is not defined with a "
+            "FREE polydisperse molecule "
+            f"({', '.join(system.free_poly_molecules())}) in the system: its "
+            "translational term uses the GN = 1 mixture placeholder, so F "
+            "and its mu/n are not exact -- declare the molecule restricted "
+            "(exact GN), or search on theta/phibulk/grand_potential")
     if item == "sys":
         if prop == "grand_potential":
             gp = system.grand_potential()
@@ -1194,6 +1294,9 @@ def _run_file(path, verbose, opened):
         _reset_start_notes()
         kal_specs = kal_columns if _output_specs(settings, "kal") else []
         pro_specs = _output_specs(settings, "pro")
+        # `.dist` (PySFBox extension): length-distribution dump for
+        # polydisperse molecules, `dist : mol : <name> : f`
+        dist_specs = _output_specs(settings, "dist")
         pro_bounds = _pro_write_bounds(settings)
         newton = _newton_options(settings)
         plan = _var_plan(settings)
@@ -1203,6 +1306,21 @@ def _run_file(path, verbose, opened):
         if has_var:
             _check_scan_domain(settings, plan)
         steps = plan[3] if has_var else [None]
+        # `var : ... : extrapolate : false` switches off the secant
+        # predictor x0 = 2 x_k - x_{k-1} of this scan; every step then
+        # starts from the previous solution as it is (like a ladder of
+        # start blocks). Where the profiles respond nonlinearly to the
+        # scanned parameter (an interface moving through the lattice, a
+        # stiff charged ladder) the extrapolated seed leaves the Newton
+        # basin: measured 5.2x more warm JFNK steps per step on a charged
+        # spherical theta ladder, ~2.6x more pseudohessian iterations on a
+        # growing droplet. The predictor stays the default for benign ramps.
+        extrapolate = True
+        if has_var:
+            scan_block = _var_roles(settings)[0]
+            if scan_block is not None:
+                extrapolate = parse_bool(last(scan_block[1], "extrapolate"),
+                                         "var : extrapolate", True)
 
         x_scan_prev = None
         _, search, target = _var_roles(settings)
@@ -1225,13 +1343,17 @@ def _run_file(path, verbose, opened):
             else:
                 tag = ""
 
-            def _solve_with(built, seed):
+            def _solve_with(built, seed, warm_started):
                 """Solve an already-built System from `seed`, retrying once
-                from the previous converged solution if a fancy seed fails."""
+                from the previous converged solution if a fancy seed fails.
+                `warm_started` marks a continuation from a converged solution
+                (the seed derives from x_prev): only such a solve runs the
+                JFNK primary of `method : jfnk-warm`."""
                 nv = built.n_var()
                 s = seed if (seed is not None and seed.size == nv) else None
                 try:
-                    return built.solve(x0=s, **newton)
+                    return built.solve(x0=s, warm_start=warm_started,
+                                       **newton)
                 except (NotImplementedError, InputAuditError):
                     # a gated feature/solver combination, or a refused
                     # state (the post-solve input audit), is not a failed
@@ -1260,7 +1382,11 @@ def _run_file(path, verbose, opened):
                              "land on the UNIFORM branch and still report "
                              "convergence; check the output profiles"
                              if fb is None else ""))
-                    return built.solve(x0=fb, **newton)
+                    # warm_start only for a real previous solution: a cold
+                    # retry flagged warm would run the JFNK root finder
+                    # cold under method : jfnk-warm
+                    return built.solve(x0=fb, warm_start=fb is not None,
+                                       **newton)
 
             system_prev_step = system     # previous step's/start's System
             system = System(settings)
@@ -1268,11 +1394,16 @@ def _run_file(path, verbose, opened):
             # structural changed, else remapped / copied by name / cold
             # with a printed note. Within one var scan, from the third step
             # on, a secant extrapolation predicts parameter-ramp steps.
-            x_before = x_scan_prev if (has_var and subl >= 2) else None
+            x_before = (x_scan_prev if (extrapolate and has_var and subl >= 2)
+                        else None)
             seed, seed_plain, note = _warm_seed(x_prev, system_prev_step,
                                                 system, x_before)
             if note:
                 print(f"start {start_i}{tag}: {note}")
+            # a warm continuation (seed derived from a previous CONVERGED
+            # solution); captured BEFORE the analytic initial_guess seed,
+            # which is a cold start
+            warm_started = seed is not None
             if seed is None and start_i == 1 and subl == 0:
                 # analytic initial guess (sys : initial_guess : ...), applied
                 # to the first calculation only, exactly like Namics
@@ -1280,7 +1411,7 @@ def _run_file(path, verbose, opened):
 
             if search is None:
                 try:
-                    x, it, err = _solve_with(system, seed)
+                    x, it, err = _solve_with(system, seed, warm_started)
                 except RuntimeError as e:
                     print(f"start {start_i}{tag}: {e}")
                     raise
@@ -1297,7 +1428,8 @@ def _run_file(path, verbose, opened):
                     built = System(settings)
                     # after the first, warm[0] is the previous search iterate
                     # (a continuation)
-                    xx, itc, errc = _solve_with(built, warm[0])
+                    xx, itc, errc = _solve_with(
+                        built, warm[0], warm_started or warm[0] is not seed)
                     warm[0] = xx
                     cap["sys"], cap["x"] = built, xx
                     cap["it"], cap["err"] = itc, errc
@@ -1361,5 +1493,8 @@ def _run_file(path, verbose, opened):
                 settings, system, start_i, subl, kal_specs, pro_specs,
                 pro_path(base, n_starts, start_i, subl, has_var), pro_bounds,
                 scan=(tag.strip(" []").split(" = ") if tag else None))
+            if dist_specs:
+                write_dist(dist_path(base, n_starts, start_i, subl, has_var),
+                           dist_specs, system)
     outputs.close()
     return system

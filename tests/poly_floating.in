@@ -1,0 +1,72 @@
+// THETA-SPECIFIED FLOATING RESTRICTED polydispersity regression (30 Jul
+// 2026, roadmap item 3 / the polydisperse-micelle + canonical-adsorption
+// mode): a restricted
+// polydisperse DIBLOCK with NO graft/pin -- the total amount theta is
+// specified (canonical ensemble) and the reservoir composition FOLLOWS:
+// the implied bulk is the per-length sum theta_n/GN_n, evaluated lag-free
+// from the same one-pass stem as the density (stem-first compute_phis
+// ordering). The E prefix exercises the field-dependent
+// BULK-side species split (prefix gets the bulk chain density cb) that a
+// homopolymer cannot see. The kal phibulk column is the IMPLIED bulk (was
+// hard 0 for every restricted poly before this landed); restricted
+// declares the SYSTEM side, so PDI_sys == PDI(declared) and the _bulk
+// family shows the fractionation (the bulk enriches in short chains under
+// this adsorbing wall -- opposite sign to poly_free.in, as it must be).
+// The second start bumps theta (warm start through the new path; two kal
+// rows). VALIDATED (tests/poly_floating_anchors.py, 30 Jul 2026):
+// independent per-length enumeration (homopolymer AND diblock) at ~1e-15,
+// free<->restricted duality at ~5e-12, uniform limit theta/V at 1e-16 in
+// 0 iterations (the lag-free signature), dual-output consistency exact.
+lat : NN : n_layers : 60
+lat : NN : geometry : planar
+lat : NN : lowerbound : surface
+
+mon : S : freedom : frozen
+mon : S : frozen_range : lowerbound
+mon : E : freedom : free
+mon : E : chi_S : -0.5
+mon : A : freedom : free
+mon : A : chi_S : -1.5
+mon : A : chi_W : 0.3
+mon : W : freedom : free
+
+mol : pol : composition : (E)1(A)40
+mol : pol : freedom : restricted
+mol : pol : theta : 1.5
+mol : pol : dispersity : 1.4
+mol : pol : distribution : lognormal
+
+mol : W : composition : (W)1
+mol : W : freedom : solvent
+
+newton : n : tolerance : 1e-8
+
+output : kal : append : false
+kal : mol : pol : theta
+kal : mol : pol : theta_exc
+kal : mol : pol : phibulk
+kal : mol : pol : Mn
+kal : mol : pol : Mw
+kal : mol : pol : PDI
+kal : mol : pol : Mn_sys
+kal : mol : pol : Mw_sys
+kal : mol : pol : PDI_sys
+kal : mol : pol : Mn_bulk
+kal : mol : pol : Mw_bulk
+kal : mol : pol : PDI_bulk
+kal : sys : NN : free_energy
+
+output : pro : append : false
+pro : mol : pol : phi
+pro : mon : E : phi
+pro : mol : pol : phi-25
+pro : mol : pol : phi-60
+
+output : dist : append : false
+dist : mol : pol : f
+
+start
+
+mol : pol : theta : 3.0
+
+start
