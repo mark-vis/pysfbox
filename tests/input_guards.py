@@ -34,7 +34,10 @@ polydisperse delta molecule, and the mean-only distributions keeping the
 declared block Mn on a cut support (dev audit MOD-1); [S] seg_size (synced
 from pysfbox-dev, 9 Dec 2026): keyword values and the mixed-size chain
 gates (branched, polydisperse, curved, simple_cubic, N-D, the bond-span
-window).
+window); [IO] (v1.5.1) scan counts truncated like Namics' (with a 1e-9
+tolerance), `output : <kind> : write : false`, alias and `-.5` search
+targets, an alias composition scan with a non-integer rung refused before
+row 0, and regula-falsi probes outside the search variable's domain.
 """
 import contextlib
 import io
@@ -914,11 +917,18 @@ for v in ("-5e-4", "1.5", "nan"):
 for k, v in (("theta", "-1"), ("n", "-0.05"), ("theta", "nan")):
     raises(f"restricted {k} {v} refused at build", AMT + RESTR.format(k, v),
            ValueError, ["mol pol", k, "out of range"])
-run_raises("descending scan 0.01 by -0.0035 to 0: refused before row 0, "
-           "naming the overshoot row", AMT + FREE.format("0.01")
-           + SCAN.format("-0.0035"), ValueError,
-           ["step 3", "value 4 of 4", "phibulk to -0.0005", "[0, 1]",
-            "end_value 0.003"])
+st = read_input(write(AMT + FREE.format("0.01")
+                      + SCAN.format("-0.0035")))[0]
+_v = runner._var_plan(st)[3]
+check("descending scan 0.01 by -0.0035 to 0: the Namics count truncates "
+      "(3 rows, the last 0.003; the rounded count planned a 4th row at "
+      "-0.0005)", len(_v) == 3 and abs(_v[-1] - 0.003) < 1e-15, repr(_v))
+run_raises("descending scan 0.01 by -0.005 to end_value -0.005: refused "
+           "before row 0, naming the row", AMT + FREE.format("0.01")
+           + SCAN.format("-0.005").replace("end_value : 0\n",
+                                           "end_value : -0.005\n"),
+           ValueError, ["step 3", "value 4 of 4", "phibulk to -0.005",
+                        "[0, 1]"])
 rows, _ = run(AMT + FREE.format("0.15") + SCAN.format("-0.05"))
 check("scan 0.15 by -0.05 to 0 runs 4 rows, the last at exactly 0.0 "
       "(end snap), absent molecule (theta_exc 0, W phibulk 1, |Omega| "
@@ -936,10 +946,10 @@ st = read_input(write(AMT + FREE.format("0.1") + "var : mol-pol : scan : "
                       " end_value : 0.3\nstart\n"))[0]
 check("_var_plan 0.1 by 0.1 ends at exactly 0.3",
       runner._var_plan(st)[3][-1] == 0.3, repr(runner._var_plan(st)[3]))
-run_raises("restricted theta scan 2 by -0.3 to 0 (last row -0.1): refused",
+run_raises("restricted theta scan 2 by -1 to -1 (last row -1): refused",
            AMT + RESTR.format("theta", "2") + "var : mol-pol : scan : theta"
-           "\nvar : mol-pol : step : -0.3\nvar : mol-pol : end_value : 0\n"
-           "start\n", ValueError, ["theta to -0.1", ">= 0"])
+           "\nvar : mol-pol : step : -1\nvar : mol-pol : end_value : -1\n"
+           "start\n", ValueError, ["theta to -1", ">= 0"])
 rows, _ = run(AMT + FREE.format("0") + "start\n")
 check("phibulk 0 still runs: theta_exc 0, W phibulk 1, |Omega| < 1e-9",
       rows[0][2] == 0.0 and rows[0][3] == 1.0 and abs(rows[0][4]) < 1e-9,
@@ -1354,6 +1364,156 @@ mol : pol : theta : 2.0
 mol : water : composition : (W)1
 mol : water : freedom : solvent
 """, NotImplementedError, ["gradients : 1"])
+print("[IO] scan counts, output write switches, search targets and probes")
+# the scan count truncates like Namics (num_of_steps is an int), with a
+# 1e-9 relative tolerance for the round-off of an exact division; the
+# oracle rows (compiled Namics) are quoted
+EXPO = ("var : mol-pol : scan : phibulk\nvar : mol-pol : scale : "
+        "exponential\nvar : mol-pol : steps : {s}\nvar : mol-pol : "
+        "end_value : {e}\nstart\n")
+LIN = ("var : mol-pol : scan : phibulk\nvar : mol-pol : step : {s}\n"
+       "var : mol-pol : end_value : {e}\nstart\n")
+
+
+def plan_of(text):
+    with contextlib.redirect_stdout(io.StringIO()):
+        return [float(v) for v in
+                runner._var_plan(read_input(write(text))[0])[3]]
+
+
+_v = plan_of(AMT + FREE.format("0.002") + EXPO.format(s=3, e=0.07))
+_oracle = [0.002, 4.8645985581955752e-03, 1.1832159566199233e-02,
+           2.8779353183036385e-02, 0.07]
+check("exponential 0.002 -> 0.07, 3 per decade (4.63 steps): the "
+      "oracle's 5 rows and values (round() gave 6 other ones)",
+      len(_v) == 5 and all(abs(a / b - 1) < 1e-12
+                           for a, b in zip(_v, _oracle)), repr(_v))
+_v = plan_of(AMT + FREE.format("0.002") + LIN.format(s=0.004, e=0.0165))
+check("linear 0.002 by 0.004 to 0.0165 (3.6 steps): the oracle's 4 "
+      "rows, the last 0.014 (round() added 0.018, past end_value)",
+      len(_v) == 4 and abs(_v[-1] - 0.014) < 1e-15, repr(_v))
+_v = plan_of(AMT + FREE.format("0.05") + LIN.format(s=0.1, e=0.35))
+check("0.05 by 0.1 to 0.35 ((0.35-0.05)/0.1 = 2.9999999999999996): "
+      "the tolerance keeps the end row (4 rows; Namics drops it)",
+      len(_v) == 4 and _v[-1] == 0.35, repr(_v))
+_v = plan_of(AMT + FREE.format("0.01") + EXPO.format(s=3, e=0.01))
+check("exponential with start == end_value: ONE row (was two identical "
+      "rows)", _v == [0.01], repr(_v))
+_v = plan_of(AMT + FREE.format("0.01") + EXPO.format(s=1, e=0.02))
+check("exponential shorter than one step (0.3 steps): its two ends",
+      len(_v) == 2 and abs(_v[-1] / 0.02 - 1) < 1e-12, repr(_v))
+
+# output : <kind> : write : false = no file, as in Namics
+_p = write(AMT + FREE.format("0.01") + "output : pro : write : false\n"
+           "pro : mol : pol : phi\nstart\n", "w.in")
+with contextlib.redirect_stdout(io.StringIO()):
+    runner.run_file(_p, verbose=False)
+check("output : pro : write : false -> no .pro, the .kal written",
+      not os.path.exists(_p[:-3] + ".pro")
+      and os.path.exists(_p[:-3] + ".kal"))
+_p = write(AMT + FREE.format("0.01") + "output : kal : write : false\n"
+           "start\n", "wk.in")
+with contextlib.redirect_stdout(io.StringIO()):
+    runner.run_file(_p, verbose=False)
+check("output : kal : write : false -> no .kal",
+      not os.path.exists(_p[:-3] + ".kal"))
+run_raises("output : pro : write : ture raises before any row",
+           AMT + FREE.format("0.01") + "output : pro : write : ture\n"
+           "pro : mol : pol : phi\nstart\n", ValueError,
+           ["output : pro : write : ture", "not a boolean"], name="wt.in")
+run_raises("a write typo in a LATER start raises before start 1 runs",
+           AMT + FREE.format("0.01") + "start\nmol : pol : phibulk : 0.02\n"
+           "output : kal : write : flase\nstart\n", ValueError,
+           ["output : kal : write : flase"], name="wl.in")
+
+# search target values
+for _lab, _txt, _want in (
+        ("an alias in a target value is substituted",
+         "alias : P : value : 0.01\nvar : mol-pol : search : theta\n"
+         "var : mol-pol : phibulk : #P#\n", 0.01),
+        ("'mu : -.5' is a number, not an eq_to_mu request",
+         "var : mol-pol : search : theta\nvar : mol-pol : mu : -.5\n",
+         -0.5)):
+    try:
+        _t = runner._var_roles(read_input(write(
+            AMT + RESTR.format("theta", "2") + _txt))[0])
+        check(_lab, bool(_t[2]) and _t[2][3] == _want, repr(_t))
+    except Exception as e:                          # noqa: BLE001
+        check(_lab, False, f"{type(e).__name__}: {e}")
+try:
+    runner._var_roles(read_input(write(
+        AMT + RESTR.format("theta", "2") + "var : mol-pol : search : theta\n"
+        "var : mol-pol : mu : mol-W\n"))[0])
+    check("'mu : mol-W' still names eq_to_mu", False, "accepted")
+except NotImplementedError as e:
+    check("'mu : mol-W' still names eq_to_mu", "eq_to_mu" in str(e))
+try:
+    runner._var_roles(read_input(write(
+        AMT + RESTR.format("theta", "2") + "var : mol-pol : search : theta\n"
+        "var : mol-pol : phibulk : abc\n"))[0])
+    check("a non-numeric target names itself", False, "accepted")
+except ValueError as e:
+    check("a non-numeric target names itself", "not a number" in str(e),
+          str(e))
+
+# an alias scan that would put a non-integer length in a composition
+COMPN = sub(AMT, "mol : pol : composition : (A)20",
+            "mol : pol : composition : (A)#N#") + "alias : N : value : 4\n"
+run_raises("alias N 4 by 2.5 in '(A)#N#': refused before row 0",
+           COMPN + FREE.format("0.01") + "var : alias-N : scan : value\n"
+           "var : alias-N : step : 2.5\nvar : alias-N : end_value : 9\n"
+           "start\n", ValueError, ["step 1", "N = 6.5", "(A)6.5",
+                                   "non-integer"], name="an.in")
+run_raises("exponential alias N 10 -> 100: refused before row 0",
+           sub(COMPN, "value : 4", "value : 10") + FREE.format("0.01")
+           + "var : alias-N : scan : value\nvar : alias-N : scale : "
+           "exponential\nvar : alias-N : steps : 2\nvar : alias-N : "
+           "end_value : 100\nstart\n", ValueError, ["step 1", "non-integer"],
+           name="ae.in")
+rows, _ = run(COMPN + FREE.format("0.01") + "var : alias-N : scan : "
+              "value\nvar : alias-N : step : 2\nvar : alias-N : "
+              "end_value : 8\nstart\n", "ai.in")
+check("the integer alias ladder 4, 6, 8 still runs", len(rows) == 3,
+      str(rows))
+
+# a regula-falsi probe outside the search variable's domain
+SRCH = """
+lat : NN : n_layers : 25
+lat : NN : geometry : planar
+lat : NN : lowerbound : surface
+mon : A : freedom : free
+mon : W : freedom : free
+mon : A : chi_S : -0.8
+mon : A : chi_W : 0.3
+mon : S : freedom : frozen
+mon : S : frozen_range : lowerbound
+mol : p : composition : (A)8
+mol : p : freedom : free
+mol : p : phibulk : {x0}
+mol : W : composition : (W)1
+mol : W : freedom : solvent
+var : mol-p : search : phibulk
+var : mol-p : theta : {t}
+output : kal : append : false
+kal : mol : p : phibulk
+kal : mol : p : theta
+"""
+try:
+    r_hi, _ = run(SRCH.format(x0=0.75, t=8), "s_hi.in")
+    r_lo, _ = run(SRCH.format(x0=0.3, t=8), "s_lo.in")
+    check("phibulk search from 0.75 (first probe 1.125 > 1) finds the "
+          "root of the search from 0.3 (0.320248)",
+          abs(r_hi[0][0] - r_lo[0][0]) < 1e-6
+          and abs(r_hi[0][0] - 0.320248) < 1e-6, f"{r_hi} vs {r_lo}")
+except Exception as e:                              # noqa: BLE001
+    check("phibulk search from 0.75", False, f"{type(e).__name__}: {e}")
+run_raises("a target beyond the domain edge (theta 40 > every phibulk < 1) "
+           "names the edge", SRCH.format(x0=0.75, t=40), RuntimeError,
+           ["up to the edge", "domain", "not reachable"], name="s_e.in")
+run_raises("the start value itself out of the domain still raises the "
+           "plain build error", SRCH.format(x0=1.5, t=8), ValueError,
+           ["phibulk 1.5", "out of range"], name="s_x.in")
+
 print("[EJ] an engine other than numpy raises instead of falling back")
 for _e in ("cuda", "fast", "Fast"):
     try:
