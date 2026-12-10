@@ -1662,6 +1662,79 @@ except Exception as e:                              # noqa: BLE001
 print(f"all done ({failures} failure(s))")
 
 
+# ---- Laplace_pressure at a `surface` ghost wall ----------------------------
+# A `surface` bound is a wall: its first interior layer is the wall's
+# contact layer, no bulk. Laplace_pressure read it as it stands; it now
+# reads the plateau past it, like a frozen wall block. The same state
+# built with a ghost wall (lower or upper) and with a frozen-block twin
+# must print the same Laplace_pressure and grand_potential.
+print("[LW] Laplace_pressure at a `surface` ghost wall == the frozen-block twin")
+_LW_LO = """
+lat : flat : geometry : planar
+lat : flat : n_layers : {nl}
+lat : flat : lowerbound : {lb}
+lat : flat : upperbound : mirror
+mon : S : freedom : frozen
+mon : S : frozen_range : {w}
+mon : A : freedom : pinned
+mon : A : pinned_range : {a}
+mon : B : freedom : free
+mon : A : chi_B : 0.4
+mon : A : chi_S : 0.6
+mon : B : chi_S : -0.6
+mol : pA : composition : (A)20
+mol : pA : theta : 19
+mol : pA : freedom : restricted
+mol : pB : composition : (B)20
+mol : pB : freedom : solvent
+newton : NN : tolerance : 1e-11
+output : kal : append : false
+kal : mol : pA : theta
+kal : sys : NN : grand_potential
+kal : sys : NN : Laplace_pressure
+start
+mon : A : freedom : free
+start
+"""
+_LW_HI = """
+lat : flat : geometry : planar
+lat : flat : n_layers : {nl}
+lat : flat : lowerbound : mirror
+lat : flat : upperbound : {ub}
+mon : W : frozen_range : {w}
+mon : W : freedom : frozen
+mon : A : freedom : free
+mon : B : freedom : free
+mon : A : chi_B : 0.5
+mon : A : chi_W : -0.8
+mon : B : chi_W : 0.3
+mol : pA : composition : (A)15
+mol : pA : theta : 12
+mol : pA : freedom : restricted
+mol : pB : composition : (B)10
+mol : pB : freedom : solvent
+newton : NN : tolerance : 1e-11
+output : kal : append : false
+kal : mol : pA : theta
+kal : sys : NN : grand_potential
+kal : sys : NN : Laplace_pressure
+start
+"""
+for _tag, _ghost, _block in (
+        ("lower", _LW_LO.format(nl=40, lb="surface", w="lowerbound",
+                                a="1;20"),
+         _LW_LO.format(nl=41, lb="mirror", w="1;1", a="2;21")),
+        ("upper", _LW_HI.format(nl=50, ub="surface", w="upperbound"),
+         _LW_HI.format(nl=51, ub="mirror", w="51;51"))):
+    _rg, _o = run(_ghost, "lw_ghost_" + _tag + ".in")
+    _rb, _o = run(_block, "lw_block_" + _tag + ".in")
+    for _k, (_a, _b) in enumerate(zip(_rg, _rb)):
+        _dev = max(abs(x - y) / (1e-2 + abs(y)) for x, y in zip(_a, _b))
+        check(f"{_tag} surface wall, row {_k + 1}: Laplace_pressure and "
+              "grand_potential == the frozen-block twin", _dev < 1e-8,
+              f"max dev {_dev:.1e}; Laplace {_a[-1]:.6e} vs {_b[-1]:.6e}")
+
+
 def main():
     return failures
 
