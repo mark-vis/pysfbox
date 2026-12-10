@@ -818,6 +818,12 @@ class System:
             return _sys_last(settings, param, default)
 
         constraint = sys_last("constraint")
+        if constraint is not None and str(constraint).strip().lower() in (
+                "none", "off", "false"):
+            # `constraint : none` RELEASES a constraint set in an earlier
+            # start (settings accumulate across starts); the runner keeps
+            # the potential blocks warm and drops the beta block
+            constraint = None
         self.constraintfields = constraint is not None
         if self.constraintfields:
             if constraint != "delta":
