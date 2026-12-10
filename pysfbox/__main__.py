@@ -23,7 +23,8 @@ def main(argv=None):
         print(__doc__)
         print("Runs Scheutjens-Fleer SCF on Namics-format input files;")
         print("writes .kal/.pro output files next to each input file.")
-        return 1
+        # help that was asked for succeeds; no arguments is a usage error
+        return 0 if args else 1
 
     # -j / -jN : run independent input files in parallel across processes.
     # Each file is a self-contained calculation writing its own .kal/.pro, so

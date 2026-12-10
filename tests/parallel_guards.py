@@ -18,6 +18,7 @@ cluster-aware parallelism). Fast; also run by tests/run_tests.py as the
    multiprocessing.Pool hangs there).
 4. `-j2` on two small inputs writes .kal/.pro byte-identical to running
    each file on its own; `-j0`/`-jx` exit 2 with a one-line message.
+5. The CLI's -h / --help return 0, no arguments returns 1 (9 Dec 2026).
 """
 import filecmp
 import os
@@ -222,7 +223,19 @@ def byte_identical():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def cli_help():
+    import contextlib
+    import io
+    from pysfbox.__main__ import main
+    for argv, want in ((["pysfbox", "-h"], 0), (["pysfbox", "--help"], 0),
+                       (["pysfbox"], 1)):
+        with contextlib.redirect_stdout(io.StringIO()):
+            got = main(argv)
+        check(got == want, f"{' '.join(argv)} returns {got} (want {want})")
+
+
 if __name__ == "__main__":
+    cli_help()
     worker_arithmetic()
     child_environment()
     worker_death()
