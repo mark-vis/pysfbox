@@ -327,6 +327,122 @@ check("state AH : chi_W (W multistate) warns",
       any("AH : chi_W" in w and "never used" in w for w in s1.warnings),
       str(s1.warnings))
 
+print("[69] alias arithmetic")
+st = read_input(write(WALL + "alias : S : value : 0.29\nalias : C : value : "
+                      "(A)10\n"))[-1]
+check("#S*100# with S = 0.29 is exactly 29",
+      substitute_aliases("#S*100#", st) == "29")
+check("a composition alias does not disable arithmetic on another alias",
+      substitute_aliases("#S*2#", st) == "0.58")
+raises("non-integral n_layers", sub(WALL, "n_layers : 20", "n_layers : 20.5"),
+       ValueError, ["integer"])
+
+print("[R1] small alias-expression results are not rounded to 0 "
+      "(review 27 Oct 2026, #1)")
+st = read_input(write(WALL + "alias : S : value : 0.29\nalias : C : value : 2"
+                      "\nalias : P : value : 10\nalias : PB : value : 5e-7\n"
+                      "alias : A : value : 0.3\nalias : B1 : value : 0.1\n"
+                      "alias : B2 : value : 0.2\n"))[-1]
+for expr, want in [("#10^-P#", 1e-10), ("#10^(-P)#", 1e-10),
+                   ("#C*1e-10#", 2e-10), ("#-C*1e-10#", -2e-10),
+                   ("#C*1e-9/2#", 1e-9), ("#C*1e-12#", 2e-12)]:
+    got = substitute_aliases(expr, st)
+    check(f"{expr} keeps {want:g}", float(got) == want, got)
+got = substitute_aliases("#PB/1000#", st)
+check("#PB/1000# (unit conversion) keeps 5e-10",
+      abs(float(got) / 5e-10 - 1) < 1e-12, got)
+check("#S*100# still snaps to 29", substitute_aliases("#S*100#", st) == "29")
+check("#C-2# (exact cancellation) is '0'",
+      substitute_aliases("#C-2#", st) == "0")
+for expr in ("#A-(B1+B2)#", "#A*10-3#"):
+    check(f"{expr} (round-off cancellation) snaps to '0'",
+          substitute_aliases(expr, st) == "0", substitute_aliases(expr, st))
+# end to end: a dilute adsorbing polymer from an alias expression must give
+# the literal row (it used to run with phibulk 0: theta_exc 0, no warning)
+ADS = """
+lat : flat : n_layers : 30
+lat : flat : geometry : planar
+lat : flat : lowerbound : surface
+mon : S : freedom : frozen
+mon : S : frozen_range : lowerbound
+mon : A : freedom : free
+mon : A : chi_S : -6
+mon : W : freedom : free
+mol : pol : composition : (A)50
+mol : pol : freedom : free
+mol : water : composition : (W)1
+mol : water : freedom : solvent
+alias : C : value : 2
+output : kal : append : false
+kal : mol : pol : phibulk
+kal : mol : pol : theta_exc
+kal : sys : NN : grand_potential
+start
+"""
+p = write(ADS.replace("start", "mol : pol : phibulk : #C*1e-10#\nstart"),
+          "alias_dilute.in")
+q = write(ADS.replace("start", "mol : pol : phibulk : 2e-10\nstart"),
+          "literal_dilute.in")
+with contextlib.redirect_stdout(io.StringIO()):
+    runner.run_file(p, verbose=False)
+    runner.run_file(q, verbose=False)
+ra = [float(v) for v in open(p[:-3] + ".kal").read().split()[3:]]
+rl = [float(v) for v in open(q[:-3] + ".kal").read().split()[3:]]
+check("phibulk : #C*1e-10# reproduces the literal 2e-10 row "
+      "(theta_exc 0.2364459, Omega -0.0316411)",
+      ra[0] == 2e-10 and abs(rl[1] - 0.2364459) < 1e-6
+      and all(abs(a - b) <= 1e-10 * max(1.0, abs(b))
+              for a, b in zip(ra, rl)), f"{ra} vs {rl}")
+
+print("[84d] alias expressions in mon values (chi, seg_size), scanned")
+# the solvent-size continuation at fixed per-molecule chi' = v*chi: ONE
+# scanned alias drives seg_size and chi through two formulas. v1.5.1 read
+# `chi_me : #1.9/(1-0.512*L)^3#` as a literal and raised in float().
+SIZED = """
+lat : flat : n_layers : 30
+lat : flat : geometry : planar
+lat : flat : lowerbound : surface
+mon : X : freedom : frozen
+mon : X : frozen_range : lowerbound
+mon : X : chi_A : -1
+mon : A : freedom : free
+mon : me : freedom : free
+mol : pol : composition : (A)50
+mol : pol : freedom : free
+mol : pol : phibulk : 0.01
+mol : water : composition : (me)1
+mol : water : freedom : solvent
+output : kal : append : false
+kal : mon : A : chi_me
+kal : sys : NN : grand_potential
+"""
+p = write(SIZED + "alias : L : value : 0.5\n"
+          "mon : A : chi_me : #1.9/(1-0.512*L)^3#\n"
+          "mon : me : seg_size : #1-0.512*L#\n"
+          "var : alias-L : scan : value\nvar : alias-L : step : -0.25\n"
+          "var : alias-L : end_value : 0.25\nstart\n", "alias_sized.in")
+lits = []
+for L in (0.5, 0.25):
+    q = write(SIZED + f"mon : A : chi_me : {1.9 / (1 - 0.512 * L) ** 3!r}\n"
+              f"mon : me : seg_size : {1 - 0.512 * L!r}\nstart\n",
+              f"literal_sized_{L}.in")
+    lits.append(q)
+with contextlib.redirect_stdout(io.StringIO()):
+    runner.run_file(p, verbose=False)
+    for q in lits:
+        runner.run_file(q, verbose=False)
+ra = [[float(v) for v in ln.split()]
+      for ln in open(p[:-3] + ".kal").read().splitlines()[1:]]
+rl = [[float(v) for v in open(q[:-3] + ".kal").read().splitlines()[1].split()]
+      for q in lits]
+check("chi_me : #1.9/(1-0.512*L)^3# and seg_size : #1-0.512*L#, scanned "
+      "over L = 0.5, 0.25, reproduce the literal rows (chi 4.6135454 at "
+      "L = 0.5)",
+      len(ra) == 2 and abs(ra[0][0] - 4.613545353617859) < 1e-12
+      and all(abs(a - b) <= 1e-7 * max(1.0, abs(b))     # warm vs cold rung
+              for r, s in zip(ra, rl) for a, b in zip(r, s)),
+      f"{ra} vs {rl}")
+
 print("[71] UTF-8 byte-order mark")
 pb = write("")
 with open(pb, "wb") as f:
@@ -1129,9 +1245,12 @@ s57 = build("alias : G : value : polymer_adsorption\n" + WALL
             + "sys : NN : initial_guess : #G#\n")
 check("#G# in a sys value is substituted (initial_guess builds a seed)",
       s57.initial_guess() is not None)
-raises("#R# in a mon chi is not substituted: raises as unparseable",
-       "alias : R : value : 0.3\n" + sub(WALL, "chi_A : 0.4", "chi_A : #R#"),
-       ValueError, ["#R#"])
+s84 = build("alias : R : value : 0.3\n"
+            + sub(WALL, "chi_A : 0.4", "chi_A : #R#"))
+check("#R# in a mon chi is substituted (aliases in every mon/mol value)",
+      any(v == 0.3 for seg in s84.segments.values()
+          for v in seg.chi.values()),
+      str({n: seg.chi for n, seg in s84.segments.items()}))
 raises("#R# in lat offset_first_layer still raises",
        "alias : R : value : 2\n" + WALL + "lat : flat : offset_first_layer :"
        " #R#\n", ValueError, ["#R#"])
