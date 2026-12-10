@@ -138,8 +138,19 @@ repeat, e.g. several output-spec lines); normal settings use override semantics
 **`alias` (`#N#` substitution)** — `alias : X : value : v` defines a
 textual substitution: every `#X#` in a field of the substitution scope (the
 exact list is under `alias` in "Scans, search, ranges, and aliases"; in short a
-composition string, an `n_layers` value, and the `sys` and `newton` values) is
-replaced by `v` before that field is parsed. Useful for a chain
+composition string, an `n_layers` value, ANY `mon`/`mol` value — `chi_X`,
+`seg_size`, ranges, `theta`, `phibulk`, … — and the `sys` and `newton` values)
+is replaced by `v` before that field is parsed. **Alias expressions:** the
+hashes may also hold an arithmetic expression of alias names and numbers —
+`+ - * /`, `^` (power) and parentheses, e.g. `#N*2#`, `#1.9/S^3#` or
+`#(A+B)/2#` — so one scanned alias can drive several keywords through
+different formulas; an unknown alias name inside an expression raises with
+the name. The result is written as an integer only when it lies within 1e-9
+relative of a nonzero integer (`#S*100#` with S = 0.29 is `29`, not
+28.999999999999996) or is zero up to the round-off of a `+`/`-`; every other
+value is written in full (`#10^-P#` at P = 10 is `1e-10`). The solvent-size
+continuation at fixed per-molecule chi' = v·chi is `mon : S : seg_size : #S#`
+plus `mon : A : chi_S : #1.9/S^3#`, scanned over `alias-S`. Useful for a chain
 length used in several places, and an alias can itself be the scanned quantity
 (`var : alias-X : scan : value`, or the `scan : X-value` shorthand on any `var`
 block, e.g. `var : mol-pol : scan : N-value`).
@@ -2127,15 +2138,28 @@ alias : N : value : 100
 ```
 
 defines the substitution `#N#`. `substitute_aliases` replaces every `#N#`
-occurrence before the field is parsed, in exactly these fields:
+occurrence — or an arithmetic expression `#...#` of alias names and numbers
+(`+ - * /`, `^`, parentheses; see the alias paragraph under Input syntax) —
+before the field is parsed, in exactly these fields:
 
 - **substituted:** composition strings (`mol : X : composition`); the lattice
-  layer counts `n_layers`, `n_layers_x/y/z`; every `sys` value; every `newton`
-  value (`sys`/`newton` since 28 Oct 2026);
+  layer counts `n_layers`, `n_layers_x/y/z`; every `mon` and `mol` value
+  (`chi_X`, `seg_size`, ranges, `theta`, `phibulk`, …); every
+  `sys` value; every `newton` value (`sys`/`newton` since 28 Oct 2026);
 - **not substituted:** the other `lat` keys (`offset_first_layer`, `lambda`,
-  bounds, …), the other `mon` and `mol` values, `state`, `reaction`, `var` and
-  the output blocks. A `#X#` in a numeric field there raises as an unparseable
-  number.
+  bounds, …), `state`, `reaction`, `var` and the output blocks. A `#X#` in a
+  numeric field there raises as an unparseable number.
+
+Two keywords driven by one scanned alias through different formulas:
+
+```
+alias : L : value : 0.5
+mon : me : seg_size : #1-0.512*L#
+mon : A : chi_me : #1.9/(1-0.512*L)^3#
+var : alias-L : scan : value
+var : alias-L : step : -0.25
+var : alias-L : end_value : 0
+```
 
 One alias can size the box and the chain at once:
 

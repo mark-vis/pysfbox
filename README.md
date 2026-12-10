@@ -84,8 +84,9 @@ byte for byte. Details: REFERENCE.md, "The `.sfbz` container"; module
 
 - **Input**: the Namics `key : name : parameter : value` format, `//`
   comments, `start` blocks (settings accumulate, like Namics), `alias`
-  (`#N#` substitution in compositions, `n_layers`, and `sys`/`newton`
-  values), and `var` parameter scans (`scan`/`step`/`end_value`),
+  (`#N#` substitution in compositions, `n_layers`, every `mon`/`mol` value
+  and the `sys`/`newton` values, including arithmetic expressions such as
+  `#1.9/(1-0.512*L)^3#`), and `var` parameter scans (`scan`/`step`/`end_value`),
   including alias scans (`scan : N-value`).
 - **Lattice**: one, **two, or three gradient directions** (`gradients : 1/2/3`),
   as in Namics. 1-gradient: planar, cylindrical, spherical, `simple_cubic`

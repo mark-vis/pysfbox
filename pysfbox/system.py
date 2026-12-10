@@ -12,6 +12,7 @@ over components, eliminated analytically inside the residual.
 """
 
 import re
+from collections import OrderedDict
 
 import numpy as np
 
@@ -332,6 +333,20 @@ def _species_chi(a, b):
     return a.seg.chi_with(b.seg)
 
 
+def _alias_block(params, settings):
+    """A COPY of a mon/mol parameter block with `#X#` aliases substituted in
+    every value that carries one (`substitute_aliases`, incl. the `#X+k#`
+    arithmetic); the block itself is returned untouched when no value has
+    a '#'. Never substitutes in place: the runner rebuilds the System from
+    the same settings at every scan step."""
+    if not any("#" in str(v[-1]) for v in params.values() if v):
+        return params
+    out = OrderedDict(params)
+    for k, v in params.items():
+        if v and "#" in str(v[-1]):
+            out[k] = list(v[:-1]) + [substitute_aliases(str(v[-1]), settings)]
+    return out
+
 class System:
     def __init__(self, settings):
         self.settings = settings
@@ -456,7 +471,14 @@ class System:
         # ---- segments ----------------------------------------------------
         self.segments = {}
         for name, params in get_blocks(settings, "mon"):
-            self.segments[name] = Segment(name, params, lat)
+            # `#X#` aliases and alias expressions in ANY mon value
+            # (`chi_S : #1.9/S^3#`, `seg_size : #S#`). Substituted on a
+            # COPY of the block: the runner rebuilds the System from the
+            # same settings at every scan step, so an in-place substitution
+            # would freeze the first alias value into the block for the
+            # rest of the scan.
+            self.segments[name] = Segment(name, _alias_block(params, settings),
+                                          lat)
         if not self.segments:
             raise ValueError("no 'mon' blocks found")
 
@@ -524,6 +546,7 @@ class System:
         # ---- molecules ---------------------------------------------------
         self.molecules = {}
         for name, params in get_blocks(settings, "mol"):
+            params = _alias_block(params, settings)   # theta, phibulk, ...
             raw = last(params, "composition")
             if raw is None:
                 # used to be a bare TypeError from substitute_aliases
