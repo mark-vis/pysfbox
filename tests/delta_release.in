@@ -1,0 +1,62 @@
+// `sys : constraint : none` releases a delta constraint set in an earlier
+// start (settings accumulate across starts). The micelle of
+// delta_micelle.in is nucleated (starts 1-2), pinned at its equilibrium
+// core/solvent ratio (start 3, beta ~0), compressed (start 4), then
+// released (start 5): the released state must return to the
+// unconstrained micelle of start 3 (kal rows 1 and 3 agree to 1.4e-7 in
+// theta, the solver floor). Before, `constraint : none` was refused.
+
+mon : PEO : freedom : free
+mon : W : freedom : free
+
+mon : CC : freedom : pinned
+mon : CC : pinned_range : 1;5
+
+mon : PEO : chi_CC : 0.3
+mon : PEO : chi_W : 0.4
+mon : CC : chi_W : 2.5
+
+mol : pol : composition : (PEO)24(CC)10
+mol : pol : freedom : restricted
+mol : pol : theta : 1090
+
+mol : solvent : composition : (W)1
+mol : solvent : freedom : solvent
+
+lat : mylat : n_layers : 100
+lat : mylat : lattice_type : hexagonal
+lat : mylat : geometry : spherical
+lat : mylat : FJC_choices : 5
+
+start
+
+mon : CC : freedom : free
+
+start
+
+output : kal : append : false
+
+kal : sys : noname : free_energy
+kal : sys : noname : grand_potential
+kal : mol : pol : theta
+kal : mol : pol : mu
+
+mol : pol : composition : (PEO)24(CC)10
+mol : pol : freedom : free
+mol : pol : phibulk : 3.38676636e-05
+
+sys : noname : constraint : delta
+sys : noname : delta_molecules : pol;solvent
+sys : noname : delta_range : (5)
+sys : noname : phi_ratio : 0.9423599057647444
+sys : noname : delta_range_units : bondlength
+
+start
+
+sys : noname : phi_ratio : 0.8025
+
+start
+
+sys : noname : constraint : none
+
+start

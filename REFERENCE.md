@@ -1345,7 +1345,7 @@ sys : NN : initial_guess : polymer_adsorption
 |---|---|---|---|
 | `initial_guess` | `polymer_adsorption`, `membrane`, `micelle`, `previous_result`, `none` | `none` | starting potentials for the **first** calculation only |
 | `overflow_protection` | `true` / `false` | (ignored) | accepted for Namics input compatibility, but a **no-op** — see below |
-| `constraint` | `delta` | (off) | pin an interface — see the delta-constraint subsection below |
+| `constraint` | `delta`, `none` | (off) | pin an interface — see the delta-constraint subsection below; `none` RELEASES a constraint set in an earlier start (settings accumulate across starts, so this is the only way to switch one off inside a file); the field blocks stay warm and β is dropped. Regression `tests/delta_release.in` |
 | `delta_range` | `(z)` or `(z1);(z2);...` | — | the pinned site(s), required with `constraint : delta` |
 | `delta_molecules` | `A;B` | — | the two molecules whose local density difference is pinned; A is the first name |
 | `phi_ratio` | positive real or `critical_ratio` | — | sets the pinned difference φ_A − φ_B = (r−1)/(r+1); this equals the ratio φ_A/φ_B = r only where φ_A + φ_B = 1; to pin an existing (unconstrained) state, declare r = (1+d)/(1−d) with d = φ_A − φ_B read from the unconstrained profiles; `critical_ratio` = √(Q_B/Q_A) (Q the molecular volume, = N for unit-size segments), the Flory–Huggins critical composition φ_A/φ_B of the pair (Namics uses √(N_A/N_B), the inverse — deliberate deviation since 7 Oct 2026) |
@@ -1407,9 +1407,9 @@ micelle/droplet (pinned core), release it, then fix the micelle-former's
 constraint holds the object at an off-equilibrium size while `grand_potential`
 traces the free-energy landscape Ω(size) that equilibrium SCF alone cannot
 reach. Scans warm-start through constraint changes (β re-seeds at 0 when the
-constraint first appears). **Raises:** `delta_range : file`
+constraint first appears; `constraint : none` releases it again). **Raises:** `delta_range : file`
 (`delta_inputfile`), the constraint on `gradients > 1`, a `constraint` value
-other than `delta`, missing `delta_range`/`delta_molecules`/`phi_ratio`.
+other than `delta` or `none`, missing `delta_range`/`delta_molecules`/`phi_ratio`.
 Oracle-validated on a 52-start micelle-compression scan (θ ≤ 8.5e-8,
 μ ≤ 6.7e-9, Ω ~1e-6 along the curve).
 
