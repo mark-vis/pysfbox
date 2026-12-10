@@ -37,7 +37,11 @@ gates (branched, polydisperse, curved, simple_cubic, N-D, the bond-span
 window); [IO] (v1.5.1) scan counts truncated like Namics' (with a 1e-9
 tolerance), `output : <kind> : write : false`, alias and `-.5` search
 targets, an alias composition scan with a non-integer rung refused before
-row 0, and regula-falsi probes outside the search variable's domain.
+row 0, and regula-falsi probes outside the search variable's domain; [M] a
+frozen mon inside a chain composition and compositions without a segment
+(9 Dec 2026); [V] the kal mon valence / Psi0 / e.psi0/kT columns (9 Dec
+2026); [PR] the pinned-room check by volume share on a mixed-size chain (9
+Dec 2026).
 """
 import contextlib
 import io
@@ -1525,6 +1529,135 @@ for _e in ("cuda", "fast", "Fast"):
 for _e in ("numpy", "np", "NumPy"):
     _o, _, _txt = newton_opts(f"newton : n : engine : {_e}\n")
     check(f"engine : {_e} stays silent", "note" not in _txt, _txt)
+
+print("[M] compositions: a frozen mon in a chain, chains without a segment")
+# a frozen mon inside a chain (Namics refuses it, molecule.cpp); it ended
+# in a bare KeyError at the first residual
+raises("frozen mon in a chain composition raises at build",
+       sub(WALL, "composition : (A)25", "composition : (S)1(A)25"),
+       ValueError, ["mol pol", "frozen segment(s) S", "frozen_range"])
+# compositions without a segment (ZeroDivisionError / AttributeError before)
+for comp in ("(A)0", "(A)0(W)0"):
+    raises(f"composition {comp} raises (no segment)",
+           sub(WALL, "composition : (A)25", f"composition : {comp}"),
+           ValueError, ["holds no segment"])
+raises("composition (A)5[(W)0] raises (empty side chain)",
+       sub(WALL, "composition : (A)25", "composition : (A)5[(W)0]"),
+       ValueError, ["empty side chain"])
+
+print("[V] kal mon : X : valence / Psi0 / e.psi0/kT (9 Dec 2026)")
+# Namics pushes `valence` for every segment and `Psi0` on a fixed-potential
+# one (segment.cpp); PySFBox printed NiN 'unknown', also as the
+# echo column of a valence or e.psi0/kT scan. ORACLE (Namics 3e9eafd, this
+# box at mirror + overflow_protection, two starts): Psi0 -1 / 0.5, valence
+# E 0, A -0.5 / -0.3, Na 1, W 0 -- identical.
+ELEC = """
+lat : L : geometry : planar
+lat : L : n_layers : 20
+lat : L : lowerbound : mirror
+lat : L : bondlength : 3e-10
+mon : E : freedom : frozen
+mon : E : frozen_range : 1;1
+mon : E : e.psi0/kT : -1
+mon : W : freedom : free
+mon : Na : freedom : free
+mon : Na : valence : 1
+mon : Cl : freedom : free
+mon : Cl : valence : -1
+mon : A : freedom : free
+mon : A : valence : -0.5
+mol : water : composition : (W)1
+mol : water : freedom : solvent
+mol : na : composition : (Na)1
+mol : na : freedom : neutralizer
+mol : cl : composition : (Cl)1
+mol : cl : freedom : free
+mol : cl : phibulk : 0.01
+mol : p : composition : (A)5
+mol : p : freedom : free
+mol : p : phibulk : 0.001
+output : kal : append : false
+kal : mon : E : Psi0
+kal : mon : E : e.psi0/kT
+kal : mon : A : valence
+kal : mon : Na : valence
+kal : mon : W : valence
+kal : mon : Na : Psi0
+kal : sys : NN : grand_potential
+start
+var : mon-A : scan : valence
+var : mon-A : end_value : -0.3
+var : mon-A : step : 0.1
+start
+var : mon-A : scan : none
+var : mon-E : scan : e.psi0/kT
+var : mon-E : end_value : 0.5
+var : mon-E : step : 0.5
+start
+"""
+try:
+    p_el = write(ELEC, "elec.in")
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        runner.run_file(p_el, verbose=False)
+    lines = open(p_el[:-3] + ".kal").read().strip().split("\n")
+    head = lines[0].split("\t")
+    rows = [ln.split("\t") for ln in lines[1:]]
+    col = {h: [r[i] for r in rows] for i, h in enumerate(head)}
+    num = lambda c: [float(v) for v in col[c]]  # noqa: E731
+    check("a valence scan echoes its own variable (scan values do not "
+          "carry into the next start)",
+          num("mon:A:valence") == [-0.5, -0.5, -0.4, -0.3] + [-0.5] * 4,
+          str(col["mon:A:valence"]))
+    check("an e.psi0/kT scan echoes Psi0 and e.psi0/kT (-1 .. 0.5)",
+          num("mon:E:Psi0") == num("mon:E:e.psi0/kT")
+          == [-1.0] * 4 + [-1.0, -0.5, 0.0, 0.5], str(col["mon:E:Psi0"]))
+    check("valence of a neutral / ion / electrode mon: 0 / 1 (declared)",
+          set(num("mon:W:valence")) == {0.0}
+          and set(num("mon:Na:valence")) == {1.0})
+    check("Psi0 on a mon without a fixed potential: NiN + context note, "
+          "never 'unknown'",
+          set(col["mon:Na:Psi0"]) == {"NiN"}
+          and "fixed-potential" in out.getvalue()
+          and "unknown" not in out.getvalue(), out.getvalue()[-400:])
+except Exception as e:                              # noqa: BLE001
+    check("valence / Psi0 kal columns", False, f"{type(e).__name__}: {e}")
+
+print("[PR] pinned room by VOLUME share on a mixed-size chain (9 Dec 2026)")
+# (P)1(D)6 with D at seg_size 0.5 (v 1/8): Q = 1.75, N = 7. The pinned P
+# volume is theta/Q; a count share theta/N (0.43 at theta 3) would pass
+# the check and the solve grind 11300 iterations to a deltamax hint. The
+# message names the volume share.
+PINROOM = """lat : flat : n_layers : 30
+lat : flat : geometry : planar
+lat : flat : lattice_type : hexagonal
+lat : flat : FJC_choices : 5
+lat : flat : lowerbound : surface
+lat : flat : upperbound : mirror
+mon : P : freedom : pinned
+mon : P : pinned_range : 1;1
+mon : D : freedom : free
+mon : D : seg_size : 0.5
+mon : W : freedom : free
+mol : W : composition : (W)1
+mol : W : freedom : solvent
+mol : pol : composition : (P)1(D)6
+mol : pol : freedom : restricted
+mol : pol : theta : {th}
+output : kal : append : false
+kal : mol : pol : theta
+start
+"""
+run_raises("PR pinned P volume 3/1.75 = 1.71 > 1 site: refused before row 0",
+           PINROOM.format(th=3), ValueError,
+           ["mon : P is pinned", "1.71429", "volume share"])
+try:
+    _p = write(PINROOM.format(th=1.5), "pr_ok.in")
+    with contextlib.redirect_stdout(io.StringIO()):
+        runner.run_file(_p, verbose=False)
+    check("PR theta 1.5 (0.86 of the site) still runs", True)
+except Exception as e:                              # noqa: BLE001
+    check("PR theta 1.5 (0.86 of the site) still runs", False, str(e))
 
 print(f"all done ({failures} failure(s))")
 
