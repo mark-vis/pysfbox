@@ -148,12 +148,35 @@ class SFNewton:
         those same pre-update operands is the identical arithmetic without the
         per-row copies. (A fully vectorised O(n^2)-temporary reformulation was
         measured SLOWER at n~600 -- memory traffic beats dispatch savings --
-        so the per-row loop stays.)"""
+        so the per-row loop stays.)
+
+        A row with w[I] == v[I] == 0 is skipped (not in the C original): there
+        bb = d, d/bb = 1, c = b = 0 and alpha is unchanged, so the row, the
+        column, w and v keep their values (row*1 + 0*w == row). These are
+        the variables whose residual and step are exactly zero, e.g. the far
+        field of a large box sitting exactly at bulk (90 % of the rows of a
+        spherical FJC-5 charged colloid). The skip needs finite operands
+        (0*inf is NaN, which the full arithmetic must propagate as in C) and
+        a nonzero pivot, so it is switched off when anything is non-finite
+        (checked in full once, at the first candidate row, so a call without
+        one pays only the two compares per row; after that each active row
+        re-checks the w/v tails it changed). Signed zeros may differ from the
+        C arithmetic on a skipped row (row*1 + 0*w turns -0.0 into +0.0);
+        no value does."""
         H = l.reshape(nvar, nvar)
+        skip_ok = None
         for I in range(nvar):
             vai = v[I]
             wai = w[I]
             d = H[I, I]
+            if (wai == 0.0 and vai == 0.0 and d != 0.0
+                    and abs(alpha) < np.inf):
+                if skip_ok is None:
+                    skip_ok = bool(np.isfinite(w).all()
+                                   and np.isfinite(v).all()
+                                   and np.isfinite(l).all())
+                if skip_ok:
+                    continue                     # the update is the identity
             bb = d + (alpha * wai) * vai
             H[I, I] = bb
             d /= bb
@@ -169,6 +192,12 @@ class SFNewton:
                 v[I + 1:] -= vai * col               # pre-update col
                 row[:] = new_row
                 col[:] = new_col
+                if skip_ok:
+                    # an active row writes only its own row/column and the
+                    # tails of w and v; a later skipped row reads those
+                    # tails, so an overflow there switches the skip off
+                    skip_ok = bool(np.isfinite(w[I + 1:]).all()
+                                   and np.isfinite(v[I + 1:]).all())
 
     @staticmethod
     def updateneg(l, w, nvar, alpha):
