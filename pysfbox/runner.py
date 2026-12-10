@@ -1,6 +1,7 @@
 """Run a Namics input file: start blocks, var scans, output writing."""
 
 import os
+import re
 
 import numpy as np
 
@@ -8,6 +9,7 @@ from .inputreader import (_copy, _suggest, get_blocks, last, parse_bool,
                           read_input, set_value, substitute_aliases)
 from .output import (collect_kal, collect_pro, dist_path, kal_path, pro_path,
                      open_kal, write_dist, write_kal_row, write_pro)
+from .model import AmountDomainError
 from .system import InputAuditError, System, _layer_count
 
 
@@ -82,10 +84,29 @@ def _newton_num(settings, block, params, key):
     return v
 
 
+_OUTPUT_KINDS = ("kal", "pro", "dist")
+
+
+def _output_write(settings, kind):
+    """`output : <kind> : write : false` switches that output type off, as
+    in Namics (output.cpp, `if (!write) return;`): no file at all. Default
+    true. The value must be a boolean: a typo raises. (The key used to be
+    read only for `output : sfbz` and was silently ignored for kal/pro/dist,
+    which were written anyway.)"""
+    params = settings.get(("output", kind))
+    if params is None:
+        return True
+    return parse_bool(last(params, "write"), f"output : {kind} : write",
+                      default=True)
+
+
 def _output_specs(settings, kind):
     """Lines like `pro : mol : pol : phi` -> [('mol','pol','phi'), ...].
     A '*' object name is expanded to every mol / mon in definition order,
-    exactly as Namics does."""
+    exactly as Namics does. Empty when `output : <kind> : write : false`
+    (_output_write)."""
+    if not _output_write(settings, kind):
+        return []
     mol_names = [name for name, _ in get_blocks(settings, "mol")]
     mon_names = [name for name, _ in get_blocks(settings, "mon")]
     specs = []
@@ -330,16 +351,31 @@ def _var_roles(settings):
                     raise ValueError("more than one 'var' target block "
                                      "(Namics allows one)")
                 tv = last(params, prop)
-                # a mu target naming another molecule (mol-Y) is Namics'
-                # 'eq_to_mu' equilibration -- not supported; name it clearly
-                # rather than let float('mol-Y') throw a bare ValueError
-                if prop == "mu" and _num(tv) is None:
+                # `#X#` aliases reach the target value like every other
+                # numeric value ('#P#' used to end in a bare float() error)
+                tvs = substitute_aliases(str(tv), settings)
+                try:
+                    tval = float(tvs)
+                except ValueError:
+                    tval = None
+                if tval is None and prop == "mu":
+                    # a mu target naming another molecule (mol-Y) is
+                    # Namics' 'eq_to_mu' equilibration -- not supported;
+                    # name it clearly. Decided by whether the value is a
+                    # number at all, not by Namics' leading-digit rule:
+                    # '-.5' is a number (it was misread as eq_to_mu)
                     raise NotImplementedError(
                         f"var target '{prop} : {tv}': equating a molecule's "
                         "mu to another molecule (eq_to_mu), and the "
                         "equate-to-solvent / balance-membrane searches, are "
                         "not supported (use the C++ Namics)")
-                target = (item, obj, prop, float(tv))
+                if tval is None:
+                    raise ValueError(
+                        f"var : {name} : {prop} : {tv} -- the target value "
+                        "is not a number"
+                        + (f" (after alias substitution: '{tvs}')"
+                           if tvs != str(tv) else ""))
+                target = (item, obj, prop, tval)
                 break
     if search is not None and target is None:
         raise ValueError("lonely search: a 'var : ... : search' needs a "
@@ -586,6 +622,20 @@ def _check_layer_grid(settings, plan):
                 f"{text}: {e}") from None
 
 
+def _scan_count(q):
+    """The number of scan STEPS (rows - 1) for a schedule spanning q steps:
+    Namics' (int) truncation (num_of_steps in molecule.cpp, lattice.cpp,
+    ...), so a scan never runs past end_value, with a 1e-9 relative
+    tolerance so that 0.3/0.1 = 2.9999999999999996 still counts 3 (a
+    deliberate difference: Namics drops that end row). A negative q (the
+    step points away from end_value; Namics refuses) gives -1, i.e. the
+    one-row schedule at the start value."""
+    q = float(q)
+    if not np.isfinite(q) or q < 0:
+        return -1
+    return int(np.floor(q + 1e-9 * max(1.0, q)))
+
+
 def _var_plan(settings):
     """The scan schedule, if a `var` scan block is present:
     (key, name, prop, values). Ignores search/target blocks. Validates the
@@ -644,8 +694,7 @@ def _var_plan(settings):
     if scale == "exponential":
         # Namics exponential scans (e.g. state alphabulk titrations,
         # state.cpp:268-304): 'steps' means steps PER DECADE, and the
-        # values interpolate log10 -- verified against the oracle
-        # (steps 12 over 6 decades -> 73 rows)
+        # values interpolate log10 (steps 12 over 6 decades -> 73 rows)
         if cur <= 0 or end <= 0:
             raise ValueError("var : scale : exponential needs positive "
                              "start and end values")
@@ -654,9 +703,20 @@ def _var_plan(settings):
             raise ValueError(f"{where} : steps must be > 0 (steps per "
                              "decade of an exponential scan)")
         decades = abs(np.log10(end / cur))
-        n = max(int(round(per_decade * decades)), 1)
+        # Namics truncates the step count, (int)(steps*log10(end/start))
+        # (molecule.cpp, segment.cpp, state.cpp), and divides the log
+        # interval into that many pieces: round() gave another row count
+        # and other intermediate values whenever the fractional part was
+        # >= 0.5. A start equal to end_value is one row (Namics divides by
+        # zero there); a range shorter than one step keeps its two ends
+        # (Namics: 0/0).
+        n = _scan_count(per_decade * decades)
+        if end == cur:
+            n = 0
+        else:
+            n = max(n, 1)
         values = [cur * 10.0 ** (i * np.log10(end / cur) / n)
-                  for i in range(n + 1)]
+                  for i in range(n + 1)] if n else [cur]
     else:
         step = float(last(params, "step", 1))
         if step == 0:
@@ -671,7 +731,7 @@ def _var_plan(settings):
                 "must be a whole number of layers (sub-layer n_layers steps "
                 "on refined lattices are a pysfbox-dev extension; this "
                 "release steps whole layers)")
-        n_steps = int(round((end - cur) / step)) + 1
+        n_steps = _scan_count((end - cur) / step) + 1
         values = [cur + i * step for i in range(max(n_steps, 1))]
         # snap the round-off of the schedule END onto end_value: 0.15 by
         # -0.05 lands on -2.8e-17, which the amount-domain pre-flight
@@ -679,6 +739,50 @@ def _var_plan(settings):
         values = [end if abs(v - end) <= 1e-9 * abs(step) else v
                   for v in values]
     return key, name, prop, values
+
+
+def _check_alias_compositions(settings, plan):
+    """Pre-flight of an ALIAS scan that feeds a molecule composition
+    (`composition : (A)#N#`): substitute every planned value and refuse a
+    rung that would put a non-integer block length into the composition --
+    BEFORE step 0, not at that rung's System build after the earlier rows
+    were written (an exponential N scan used to write its N = 10 row, then
+    raise 'cannot parse composition (A)31.62...'). Substitute and compare,
+    like _check_layer_grid: an alias expression is judged by its result.
+    Namics casts an exponential alias value with (int); PySFBox refuses
+    instead of truncating, so the row label always is the chain length
+    solved."""
+    key, name, _prop, values = plan
+    if key != "alias":
+        return
+    comps = [(bn, last(mp, "composition")) for bn, mp in
+             get_blocks(settings, "mol")]
+    comps = [(bn, c) for bn, c in comps if c is not None and "#" in str(c)]
+    if not comps:
+        return
+    for i, v in enumerate(values):
+        vt = int(v) if float(v).is_integer() else v
+        trial = dict(settings)
+        trial[("alias", name)] = dict(settings[("alias", name)])
+        trial[("alias", name)]["value"] = [str(vt)]
+        for bn, text in comps:
+            try:
+                sub = substitute_aliases(str(text), trial)
+            except ValueError:
+                continue                  # the build raises its own message
+            # a count follows ')' (block length) or ',' (@dend/@comb
+            # arguments); mon names sit inside the parentheses
+            if re.search(r"[),]\s*[-+]?(?:\d*\.\d|\d+[eE]|inf\b|nan\b)",
+                         sub) and not re.search(r"\d\.\d", str(text)):
+                raise ValueError(
+                    f"var : alias-{name} : scan : value: step {i} (value "
+                    f"{i + 1} of {len(values)}, {name} = {vt}) sets mol : "
+                    f"{bn} : composition to '{sub}', a non-integer block "
+                    "length -- an alias used in a composition must take "
+                    "whole numbers: use a linear scan with an integer step "
+                    "(an exponential scale or a fractional step gives "
+                    "non-integer rungs), or list the chain lengths as "
+                    "start blocks")
 
 
 # the domains of the scannable amounts (Namics molecule.cpp:421/506 and
@@ -696,8 +800,10 @@ def _check_scan_domain(settings, plan):
     alphabulk): every planned value must lie in the quantity's domain, else
     the scan raises BEFORE step 0, naming the step and the value (review
     27 Oct 2026, #32/#44). A descending linear ladder whose step does not
-    divide the range used to overshoot end_value 0 by one row and write a
-    converged-looking row of no physical state (a negative free phibulk).
+    divide the range used to overshoot end_value 0 by one row (the rounded
+    count; the count truncates like Namics now, so a linear schedule no
+    longer passes end_value) and write a converged-looking row of no
+    physical state (a negative free phibulk).
     Molecule / the bulk-ionisation solve refuse the same values at build
     time; this check only moves the refusal ahead of the rows already
     written. (Aliases do not reach these fields in this release, so an
@@ -714,30 +820,16 @@ def _check_scan_domain(settings, plan):
                       "")).strip()
         if fr != ("free" if prop == "phibulk" else "restricted"):
             return
-    scan_params = _var_roles(settings)[0][1]
-    linear = (str(last(scan_params, "scale", "linear")).strip().lower()
-              == "linear")
     for i, v in enumerate(values):
         val = float(v)
         if ok(val):
             continue
         sched = ", ".join(f"{float(x):g}" for x in values[:8]) + (
             ", ..." if len(values) > 8 else "")
-        hint = ""
-        if linear and i == len(values) - 1 and i > 0:
-            # the documented round(): the step does not divide the range,
-            # and the extra last row left the domain
-            start = float(values[0])
-            step = float(values[1]) - start
-            end = float(last(scan_params, "end_value"))
-            k = max(int(np.ceil(abs(end - start) / abs(step) - 1e-9)), 1)
-            hint = (f" -- the step {step:g} does not divide end_value - "
-                    f"start; use step {(end - start) / k:g} or end_value "
-                    f"{float(values[-2]):g}")
         raise ValueError(
             f"var : {key}-{name} : scan : {prop}: step {i} (value {i + 1} "
             f"of {len(values)}) sets {key} : {name} : {prop} to {val:g}, "
-            f"outside its domain {dom} (schedule {sched}){hint}")
+            f"outside its domain {dom} (schedule {sched})")
 
 
 def _set_search(settings, search, X):
@@ -914,6 +1006,15 @@ def _classify_readouts(probes, c, rel=1e-9):
     return "unclear", None
 
 
+class _ProbeOutOfDomain(Exception):
+    """A regula-falsi probe whose search value the System refused at build
+    time (AmountDomainError): internal to _regula_falsi."""
+
+    def __init__(self, X, err):
+        super().__init__(str(err))
+        self.X, self.err = X, err
+
+
 def _regula_falsi(resid, x_start, tol, deltamax, itlimit, verbose, label):
     """Scalar root find for the super-iteration: drive resid(X) (the signed
     target error) to zero by adjusting the search value X. resid(X) runs a
@@ -947,6 +1048,16 @@ def _regula_falsi(resid, x_start, tol, deltamax, itlimit, verbose, label):
         # last converged state -- in a scan, the scan step.
         try:
             f = resid(X)
+        except AmountDomainError as e:
+            # the probe left the search variable's domain (a phibulk
+            # above 1): the System refused it at build time, no SCF ran.
+            # At the start value that is the user's own input -- raise it;
+            # at a search probe, let the bracket logic try the other
+            # direction or a shorter step (the upward x*grow probe used to
+            # end the whole search although the root lay downhill)
+            if not probes:
+                raise
+            raise _ProbeOutOfDomain(X, e) from e
         except InputAuditError:
             # a refused state (the post-solve input audit) is not an SCF
             # failure: pass its message through
@@ -971,6 +1082,19 @@ def _regula_falsi(resid, x_start, tol, deltamax, itlimit, verbose, label):
         probes.append((X, f))
         return f
 
+    domain_hits = []            # (X, message) of probes outside the domain
+
+    def try_rf(X):
+        """rf(X), or None when X is outside the search variable's domain."""
+        try:
+            return rf(X)
+        except _ProbeOutOfDomain as e:
+            domain_hits.append((e.X, str(e.err)))
+            if verbose:
+                print(f"    {label} probe at {e.X:.6g} is outside the "
+                      f"domain ({e.err}) -- not used")
+            return None
+
     grow = 1.0 + max(abs(deltamax), 1e-3)
     f0 = rf(x_start)
     it = 1
@@ -983,29 +1107,65 @@ def _regula_falsi(resid, x_start, tol, deltamax, itlimit, verbose, label):
     # probe one step each way, then expand DOWNHILL (toward smaller |error|)
     # -- the search variables are positive, so multiplicative steps keep them
     # positive; committing to the downhill direction avoids marching into the
-    # stiff, hard-to-converge large-value region.
-    fu = rf(x_start * grow)
+    # stiff, hard-to-converge large-value region. A probe outside the
+    # variable's domain (None) is skipped: the other direction is tried,
+    # and an expansion that leaves the domain shortens its step toward the
+    # domain edge.
+    fu = try_rf(x_start * grow)
     it += 1
-    if abs(fu) <= tol:
+    if fu is not None and abs(fu) <= tol:
         return x_start * grow, it
-    if fu * f0 < 0.0:
+    if fu is not None and fu * f0 < 0.0:
         bracket = (x_start, f0, x_start * grow, fu)
     else:
-        fd = rf(x_start / grow)
+        fd = try_rf(x_start / grow)
         it += 1
-        if abs(fd) <= tol:
+        if fd is not None and abs(fd) <= tol:
             return x_start / grow, it
-        if fd * f0 < 0.0:
+        if fd is not None and fd * f0 < 0.0:
             bracket = (x_start / grow, fd, x_start, f0)
+        elif fu is None and fd is None:
+            raise RuntimeError(
+                f"{label} search: both bracket probes "
+                f"({x_start * grow:.6g} and {x_start / grow:.6g}) are "
+                f"outside the search variable's domain "
+                f"({domain_hits[-1][1]}); start the search from another "
+                "value or shrink 'newton : ... : super_deltamax'")
         else:
-            direction = grow if abs(fu) < abs(fd) else 1.0 / grow
-            x, f = (x_start * grow, fu) if direction == grow \
-                else (x_start / grow, fd)
+            x, f = x_start, f0
+            if fu is not None and fd is not None:
+                direction = grow if abs(fu) < abs(fd) else 1.0 / grow
+                x, f = (x_start * grow, fu) if direction == grow \
+                    else (x_start / grow, fd)
+            elif fu is None and abs(fd) < abs(f0):
+                direction = 1.0 / grow                # downhill is down
+                x, f = x_start / grow, fd
+            elif fd is None and abs(fu) < abs(f0):
+                direction = grow                      # downhill is up
+                x, f = x_start * grow, fu
+            else:
+                # downhill is the out-of-domain side: approach its edge
+                # from the start in shorter steps
+                direction = (grow if fu is None else 1.0 / grow) ** 0.5
             bracket = None
             while it < itlimit:
                 xn = x * direction
-                fn = rf(xn)
+                fn = try_rf(xn)
                 it += 1
+                if fn is None:
+                    # shorten the step toward the domain edge; when it has
+                    # shrunk to nothing the target lies beyond the edge
+                    # (the error keeps its sign up to it)
+                    direction = direction ** 0.5
+                    if abs(np.log(direction)) < 1e-6:
+                        raise RuntimeError(
+                            f"{label} search could not bracket the target: "
+                            f"the target error keeps its sign ({f:.3e} at "
+                            f"{x:.6g}) up to the edge of the search "
+                            f"variable's domain ({domain_hits[-1][1]}); the "
+                            "target is not reachable with this search "
+                            "variable")
+                    continue
                 if abs(fn) <= tol:
                     return xn, it
                 if fn * f < 0.0:
@@ -1294,6 +1454,9 @@ def _run_file(path, verbose, opened):
     # start shifted that start's values under the wrong labels (review
     # 6 Oct 2026, #44). A start still writes a row only once kal output is
     # declared (as in Namics: no row for starts before the first kal line).
+    for st in calculations:           # a write-flag typo raises before
+        for kind in _OUTPUT_KINDS:     # the first solve, in any start
+            _output_write(st, kind)
     kal_columns = _output_specs(calculations[-1], "kal")
     outputs = _Outputs(base, path,
                        [f"{k}:{n}:{p}" for k, n, p in kal_columns])
@@ -1313,6 +1476,7 @@ def _run_file(path, verbose, opened):
             _check_layer_grid(settings, plan)
         if has_var:
             _check_scan_domain(settings, plan)
+            _check_alias_compositions(settings, plan)
         steps = plan[3] if has_var else [None]
         # `var : ... : extrapolate : false` switches off the secant
         # predictor x0 = 2 x_k - x_{k-1} of this scan; every step then

@@ -1548,6 +1548,7 @@ pro : sys : NN : psi
 
 | param | values | default | meaning |
 |---|---|---|---|
+| `write` | true / false | true | **Per output type, as in Namics**: `output : pro : write : false` writes no `.pro` files at all (likewise `kal` and `dist`); the spec lines stay in the input. A value that is not a boolean raises before the first calculation (before v1.5.1, `write` was read only for `output : sfbz` and silently ignored here). |
 | `write_bounds` | true / false | false | On `pro` only: also emit the `fjc` ghost (boundary) layers, filled per the boundary condition (Namics `LGrad1::PutProfiles`). false = interior layers only. Ignored for N-D (2D/3D) lattices. |
 | `append` | true / false | — | **Accepted but never read.** PySFBox always writes a fresh `.kal` per run (see file semantics below) and a fresh `.pro` per dump. Kept only so Namics-style inputs parse; the value has no effect. |
 
@@ -1918,25 +1919,45 @@ var : mol-poly : end_value : 100
 | `steps` | int | `1` | **exponential only**: number of steps per decade |
 | `extrapolate` | `true` / `false` | `true` | the secant predictor `x0 = 2x_k − x_{k−1}` that seeds each scan step from the third on with the two previous solutions. `false`: every step starts from the previous solution as it is, exactly like the same ladder written as `start` blocks. Set it where the profiles respond nonlinearly to the scanned parameter: an oil droplet grown by a `theta` scan needed 43–44 pseudohessian iterations per step without the predictor and 100–137 with it; a 10k-variable charged spherical `theta` ladder needed 227 instead of 27 warm JFNK steps on one step. Keep the default for benign ramps. Any other value than true/false (or 1/0, yes/no, on/off) raises. PySFBox extension |
 
-- **Linear** produces `round((end − start)/step) + 1` values (both ends
-  included). If `step` has the wrong sign for the direction, the count collapses
-  to a single step at the start value. A value within 1e-9·step of `end_value`
-  is set to `end_value` exactly (0.15 by −0.05 ends at 0, not −2.8e-17).
+- **Linear** produces `int((end − start)/step) + 1` values: the count is
+  TRUNCATED like Namics' (`num_of_steps` is an `int`), so the scan starts at
+  the start value and never runs past `end_value`; when `step` does not divide
+  the range the last row is the last step short of it (0.002 by 0.004 to
+  0.0165 gives 0.002 … 0.014, 4 rows, as in Namics). One deliberate
+  difference: a 1e-9 relative tolerance on the quotient keeps an end row that
+  only round-off moves below an integer ((0.35 − 0.05)/0.1 =
+  2.9999999999999996: PySFBox 4 rows ending at 0.35, Namics 3). Before
+  v1.5.1 the count was rounded, which added a row past `end_value`
+  whenever the fractional part was ≥ 0.5. If `step` has the wrong sign for
+  the direction, the count collapses to a single step at the start value
+  (Namics refuses). A value within 1e-9·step of `end_value` is set to
+  `end_value` exactly (0.15 by −0.05 ends at 0, not −2.8e-17).
 - **Amount domains** _(since 28 Oct 2026)_: before the first row, every
   planned value of a scanned free `phibulk` (domain [0, 1]), restricted
   `theta`/`n` (≥ 0) or state `alphabulk` ((0, 1)) is checked, and a value
-  outside its domain raises naming the step and the value. When `step` does not
-  divide `end_value − start`, the rounded count above can add a row past
-  `end_value` (0.01 by −0.0035 to 0 plans 0.01, 0.0065, 0.003, −0.0005); out
-  of the domain that row is refused with a dividing step suggested, where it
-  used to be written as a converged row of no physical state. The same values
-  raise at build time in a plain input (`mol pol: phibulk -0.01 is out of
-  range 0 .. 1`), as in Namics.
+  outside its domain raises naming the step and the value (an `end_value`
+  outside the domain, e.g. a phibulk ladder down to −0.005). The rounded
+  count of before v1.5.1 could add a row past `end_value` (0.01 by −0.0035
+  to 0 planned −0.0005); the truncated count stops at 0.003. The same
+  values raise at build time in a plain input (`mol pol: phibulk -0.01 is
+  out of range 0 .. 1`), as in Namics.
+- **Alias in a composition**: an alias scan whose alias sets a block length
+  (`composition : (A)#N#`) must give whole numbers on every rung; a
+  non-integer rung (`step : 2.5`, or any exponential scale) is refused
+  before the first row, naming the step and the composition. (Namics casts
+  an exponential alias value with `(int)`; PySFBox refuses rather than
+  solve another chain length than the row says.)
 - **Exponential** (`scale : exponential`) interpolates in `log10`; `steps` is the
   number of steps **per decade**, so it takes as many steps from 10→100 as from
   100→1000. Both start and `end_value` must be positive (else it raises). This is
   the idiom for `state` `alphabulk` titrations, e.g. `steps : 12` over 6 decades
-  gives 73 rows.
+  gives 73 rows. The number of intervals is `int(steps · decades)`, truncated
+  like Namics' (with the 1e-9 tolerance above), and the log range is split
+  into exactly that many intervals: 0.002 → 0.07 at `steps : 3` (4.63 steps)
+  gives Namics' 5 rows 0.002, 4.86e-3, 1.18e-2, 2.88e-2, 0.07 (since
+  v1.5.1; the rounded count gave 6 rows, none of the intermediate values
+  Namics'). A range shorter than one step keeps its two ends; `end_value`
+  equal to the start value is one row (Namics divides by zero there).
 - The `var` block may carry sfbox's `type : integer/real` and `output_name`
   params; PySFBox **ignores** them (integer vs real is auto-detected;
   `.pro` files are numbered by step index, not renamed).
@@ -2036,7 +2057,16 @@ The outer solver is a robust **bracket-then-Illinois false position**
 a positive-definite bracket geometrically (the search variables are positive),
 then does Illinois-weighted false position. The root is unique, so it lands on
 the same solution; only the path differs. Failure to bracket, or a
-non-monotone/unreachable target, raises with actionable advice.
+non-monotone/unreachable target, raises with actionable advice. A bracket
+probe outside the search variable's DOMAIN (a phibulk above 1) is refused at
+the System build before any SCF runs; since v1.5.1 the search skips that
+probe instead of aborting: it tries the other direction, and an expansion
+toward the domain edge shortens its step there. A target that keeps its sign
+up to the edge raises naming the edge. (Before, a phibulk search started
+above 1/(1 + `super_deltamax`) ended with "phibulk 1.125 is out of range"
+even when the root lay below the start.) Target values take `#X#` aliases,
+and `mu : -.5` is a number (only a non-numeric `mu` value names the
+unsupported `eq_to_mu`).
 
 ### Frozen / pinned ranges
 

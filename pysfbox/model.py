@@ -13,6 +13,14 @@ import numpy as np
 from .inputreader import last, _suggest
 
 
+class AmountDomainError(ValueError):
+    """A molecule amount outside its domain, refused when the System is
+    built: a free phibulk outside 0..1, or a negative restricted theta/n.
+    A ValueError like before; its own class so the regula-falsi search can
+    tell a PROBE that left the domain (try the other direction, shorten
+    the step) from any other build error."""
+
+
 # ---------------------------------------------------------------- segments
 class Segment:
     def __init__(self, name, params, lat):
@@ -1136,7 +1144,7 @@ class Molecule:
         # Written as 'not (..)' so NaN is refused too; the solvent's and
         # the neutralizer's phibulk are set by the bulk closure, not declared
         if self.freedom == "free" and not (0.0 <= self.phibulk <= 1.0):
-            raise ValueError(
+            raise AmountDomainError(
                 f"mol {name}: phibulk {self.phibulk:g} is out of range "
                 "0 .. 1 (a bulk volume fraction; 'phibulk : 0' switches "
                 "the molecule off)")
@@ -1144,7 +1152,7 @@ class Molecule:
             for key in ("theta", "n"):
                 if last(params, key) is not None \
                         and not (getattr(self, key) >= 0.0):
-                    raise ValueError(
+                    raise AmountDomainError(
                         f"mol {name}: {key} {getattr(self, key):g} is out "
                         f"of range (an amount, >= 0; '{key} : 0' switches "
                         "the molecule off)")
