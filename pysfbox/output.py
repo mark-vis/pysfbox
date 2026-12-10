@@ -128,16 +128,33 @@ def format_kal_row(row):
     return "\t".join(fields) + "\n"
 
 
+def open_kal(path, specs, new_file):
+    """Open a .kal for writing rows: a new file (or a missing one) is
+    truncated and gets the header line, an existing one is appended to.
+    Returns the open file object; the caller writes rows with
+    write_kal_row and closes it."""
+    if new_file or not os.path.exists(path):
+        fp = open(path, "w")
+        fp.write("\t".join(f"{k}:{n}:{p}" for k, n, p in specs) + "\n")
+        return fp
+    return open(path, "a")
+
+
+def write_kal_row(fp, row):
+    """One collect_kal row on an open .kal, flushed at once so the file on
+    disk always holds every finished state (live tailing, killed runs)."""
+    fp.write(format_kal_row(row))
+    fp.flush()
+
+
 def write_kal(path, specs, system, new_file, row=None):
     """specs: list of (key, name, prop); row: a collect_kal result to
-    reuse (else collected here)."""
+    reuse (else collected here). Opens and closes the file per call; a
+    run keeps one handle open instead (runner._Outputs)."""
     if row is None:
         row = collect_kal(specs, system)
-    mode = "w" if new_file or not os.path.exists(path) else "a"
-    with open(path, mode) as fp:
-        if mode == "w":
-            fp.write("\t".join(f"{k}:{n}:{p}" for k, n, p in specs) + "\n")
-        fp.write(format_kal_row(row))
+    with open_kal(path, specs, new_file) as fp:
+        write_kal_row(fp, row)
 
 
 def collect_pro(specs, system, write_bounds=False):

@@ -87,7 +87,11 @@ GUARD_SCRIPTS = (("input_guards", "all guards raise"),
                   "sized JFNK-stall note once per start, error advice"),
                  ("solver_cascade_guards",
                   "newton key ranges, method : newton above the cap, "
-                  "stage fall-through, sized rescue, extrapolate"))
+                  "stage fall-through, sized rescue, extrapolate"),
+                 ("updatpos_skip_guard",
+                  "updatpos identity-row skip == former loop, bitwise"),
+                 ("site_average_guards",
+                  "1-gradient stencil in place == former form, bitwise"))
 
 
 def _field(v, strings):

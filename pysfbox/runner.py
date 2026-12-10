@@ -7,7 +7,7 @@ import numpy as np
 from .inputreader import (_copy, _suggest, get_blocks, last, parse_bool,
                           read_input, set_value, substitute_aliases)
 from .output import (collect_kal, collect_pro, dist_path, kal_path, pro_path,
-                     write_dist, write_kal, write_pro)
+                     open_kal, write_dist, write_kal_row, write_pro)
 from .system import InputAuditError, System, _layer_count
 
 
@@ -111,7 +111,7 @@ class _Outputs:
     def __init__(self, base, input_path, kal_labels):
         self.base, self.input_path = base, input_path
         self.kal_labels = kal_labels
-        self.kal_started = False
+        self.kal_file = None      # the .kal, open from the first row on
         self.container = None
 
     def write(self, settings, system, start, step, kal_specs, pro_specs,
@@ -123,9 +123,12 @@ class _Outputs:
         data = (collect_pro(pro_specs, system, pro_bounds)
                 if pro_specs and not kal_only else None)
         if row is not None and text:
-            write_kal(kal_path(self.base), kal_specs, system,
-                      new_file=not self.kal_started, row=row)
-            self.kal_started = True
+            # one handle for the whole input: reopening the file per row
+            # cost ~1-3 ms a row (more on synced folders)
+            if self.kal_file is None:
+                self.kal_file = open_kal(kal_path(self.base), kal_specs,
+                                         new_file=True)
+            write_kal_row(self.kal_file, row)
         if data is not None and text:
             write_pro(pro_file, pro_specs, system, data=data)
         if on and (row is not None or data is not None):
@@ -138,8 +141,13 @@ class _Outputs:
                                scan=scan)
 
     def close(self):
-        if self.container is not None:
-            self.container.close()
+        try:
+            if self.kal_file is not None:
+                self.kal_file.close()
+                self.kal_file = None
+        finally:
+            if self.container is not None:
+                self.container.close()
 
 
 def _pro_write_bounds(settings):
