@@ -1799,11 +1799,32 @@ class System:
         lat = self.lat
         free = np.where(lat.interior & (self.ksam > 0))[0]
         sites = []
-        for i_end, order in ((lat.fjc, free), (lat.M - 2 * lat.fjc,
-                                               free[::-1])):
-            sites.append(i_end if self.ksam[i_end] > 0
-                         else self._core_plateau_site(gpd, order))
+        for upper, i_end, order in ((False, lat.fjc, free),
+                                    (True, lat.M - 2 * lat.fjc, free[::-1])):
+            sites.append(self._core_plateau_site(gpd, order)
+                         if self._wall_end(upper) else i_end)
         return sites[0], sites[1]
+
+    def _wall_end(self, upper):
+        """True when that end of a 1-gradient box is a WALL, so its first
+        interior layer is no bulk to read a pressure at: the end layer is
+        frozen (a core or wall block), or the bound is `surface` (a ghost
+        wall; then the first interior layer is the wall's CONTACT layer).
+        The second case used to be read as it stands: a droplet on a core
+        built as `lowerbound : surface` + offset_first_layer printed
+        -4.4e-2 where its frozen-block twin (the same state to 12 digits)
+        prints +1.17e-2, and a Laplace_pressure search converged to
+        another droplet. The lower `surface` of a curved lattice at offset
+        0 is the centre, not a wall."""
+        lat = self.lat
+        i_end = lat.M - 2 * lat.fjc if upper else lat.fjc
+        if self.ksam[i_end] <= 0:
+            return True
+        bound = getattr(lat, "upperbound" if upper else "lowerbound", None)
+        if bound != "surface":
+            return False
+        return (upper or lat.geometry == "planar"
+                or getattr(lat, "offset", 0.0) > 0)
 
     def _core_plateau_site(self, gpd, sites):
         """Bulk-plateau site next to a frozen block, for the Laplace
@@ -2375,15 +2396,15 @@ class System:
             if prop == "Laplace_pressure" and self.lat.gradients == 1:
                 dp, w_last = self.laplace_pressure()
                 lat = self.lat
-                if self.ksam[lat.fjc] <= 0 or self.ksam[lat.M - 2
-                                                         * lat.fjc] <= 0:
-                    # a frozen end layer (28 Oct 2026): read at the bulk
-                    # plateau past it, NiN when there is none
+                if self._wall_end(False) or self._wall_end(True):
+                    # a frozen end layer or a `surface` ghost wall: read
+                    # at the bulk plateau past it, NiN when there is none
                     gpd = self.grand_potential_density()
                     sites = self._laplace_sites(gpd)
                     if not np.isfinite(dp):
-                        print("  note: sys : Laplace_pressure: an end layer "
-                              "is frozen (a core or wall block) and there "
+                        print("  note: sys : Laplace_pressure: an end is a "
+                              "wall (a frozen core or wall block, or a "
+                              "`surface` bound) and there "
                               "is no bulk plateau past it (a thin shell or "
                               "film around the core?): the pressure "
                               "difference is undefined -> NiN")
