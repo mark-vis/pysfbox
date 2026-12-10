@@ -37,7 +37,9 @@ gates (branched, polydisperse, curved, simple_cubic, N-D, the bond-span
 window); [IO] (v1.5.1) scan counts truncated like Namics' (with a 1e-9
 tolerance), `output : <kind> : write : false`, alias and `-.5` search
 targets, an alias composition scan with a non-integer rung refused before
-row 0, and regula-falsi probes outside the search variable's domain.
+row 0, and regula-falsi probes outside the search variable's domain. [M] a
+frozen mon inside a chain composition and compositions without a segment
+(9 Dec 2026).
 """
 import contextlib
 import io
@@ -1525,6 +1527,21 @@ for _e in ("cuda", "fast", "Fast"):
 for _e in ("numpy", "np", "NumPy"):
     _o, _, _txt = newton_opts(f"newton : n : engine : {_e}\n")
     check(f"engine : {_e} stays silent", "note" not in _txt, _txt)
+
+print("[M] compositions: a frozen mon in a chain, chains without a segment")
+# a frozen mon inside a chain (Namics refuses it, molecule.cpp); it ended
+# in a bare KeyError at the first residual
+raises("frozen mon in a chain composition raises at build",
+       sub(WALL, "composition : (A)25", "composition : (S)1(A)25"),
+       ValueError, ["mol pol", "frozen segment(s) S", "frozen_range"])
+# compositions without a segment (ZeroDivisionError / AttributeError before)
+for comp in ("(A)0", "(A)0(W)0"):
+    raises(f"composition {comp} raises (no segment)",
+           sub(WALL, "composition : (A)25", f"composition : {comp}"),
+           ValueError, ["holds no segment"])
+raises("composition (A)5[(W)0] raises (empty side chain)",
+       sub(WALL, "composition : (A)25", "composition : (A)5[(W)0]"),
+       ValueError, ["empty side chain"])
 
 print(f"all done ({failures} failure(s))")
 

@@ -487,6 +487,10 @@ def _parse_seq(s, pos, segments, mol_name):
             if pos >= n or s[pos] != "]":
                 raise ValueError(f"mol {mol_name}: unbalanced '[' in '{s}'")
             pos += 1
+            if sub_first is None:                # '[(B)0]' or '[]'
+                raise ValueError(
+                    f"mol {mol_name}: empty side chain in '{s}' (a bracket "
+                    "holds no segment; every run count inside it is 0)")
             tail.children.append(sub_first)      # side chain: tail unchanged
             continue
         if c != "(":
@@ -750,7 +754,7 @@ def make_distribution(kind, Nn, pdi, nmax, nmin=1):
     distribution : <kind>`). Kinds without a dispersity parameter (poisson,
     flory) ignore pdi; the caller warns if one was declared.
 
-    SHORTEST LENGTH nmin > 1 (audit 9 Dec 2026, MOD-1; Mark's option (a)):
+    SHORTEST LENGTH nmin > 1 (9 Dec 2026):
     a kind WITHOUT a dispersity parameter is defined by its mean alone, so
     its parameter is chosen such that the CONDITIONAL mean on n >= nmin is
     the declared Nn: the distribution is generated on n' = n - (nmin - 1)
@@ -1133,6 +1137,21 @@ class Molecule:
                     raise ValueError(f"mol {name}: unknown mon '{mon}'")
                 self.seq.extend([segments[mon]] * n)
         self.N = len(self.seq)
+        # an empty chain ('(A)0') died in a ZeroDivisionError, a frozen mon
+        # in a chain in a bare KeyError at the first residual (9 Dec 2026);
+        # Namics refuses the latter explicitly (molecule.cpp)
+        if self.N == 0:
+            raise ValueError(
+                f"mol {name}: composition '{composition}' holds no segment "
+                "(every run count is 0)")
+        frozen = sorted({sg.name for sg in self.seq
+                         if sg.freedom == "frozen"})
+        if frozen:
+            raise ValueError(
+                f"mol {name}: composition contains frozen segment(s) "
+                f"{', '.join(frozen)}: a frozen mon is a wall, not part of a "
+                "chain -- declare it only through its frozen_range (as in "
+                "Namics); a chain anchored to a site uses a pinned mon")
         self.phibulk = float(last(params, "phibulk", 0.0))
         self.n = float(last(params, "n", 0.0))
         self.theta = float(last(params, "theta", self.n * self.N))
