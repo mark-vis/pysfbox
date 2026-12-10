@@ -25,17 +25,10 @@ def _reset_file_notes():
 
 
 def _reset_start_notes():
-    """Forget the once-per-START notes (system._START_NOTES), e.g. the
-    sized-system JFNK hint: once per start, not once per scan step."""
-    from . import system
-    system._START_NOTES.clear()
-
-
-def _reset_start_notes():
-    """Forget the once-per-START notes (system._START_NOTES): a note
-    that names a site of this start's state (the Laplace_pressure plateau
-    past a frozen block) is printed once per start, not once per scan
-    step or search probe."""
+    """Forget the once-per-START notes (system._START_NOTES): the
+    sized-system JFNK hint, or a note that names a site of this start's
+    state (the Laplace_pressure plateau past a frozen block), is printed
+    once per start, not once per scan step or search probe."""
     from . import system
     system._START_NOTES.clear()
 
