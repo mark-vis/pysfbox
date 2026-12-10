@@ -37,11 +37,11 @@ gates (branched, polydisperse, curved, simple_cubic, N-D, the bond-span
 window); [IO] (v1.5.1) scan counts truncated like Namics' (with a 1e-9
 tolerance), `output : <kind> : write : false`, alias and `-.5` search
 targets, an alias composition scan with a non-integer rung refused before
-row 0, and regula-falsi probes outside the search variable's domain. [M] a
+row 0, and regula-falsi probes outside the search variable's domain; [M] a
 frozen mon inside a chain composition and compositions without a segment
-(9 Dec 2026). [M] a frozen mon inside a chain composition and compositions
-without a segment (9 Dec 2026); [V] the kal mon valence / Psi0 / e.psi0/kT
-columns (9 Dec 2026).
+(9 Dec 2026); [V] the kal mon valence / Psi0 / e.psi0/kT columns (9 Dec
+2026); [PR] the pinned-room check by volume share on a mixed-size chain (9
+Dec 2026).
 """
 import contextlib
 import io
@@ -1622,6 +1622,42 @@ try:
           and "unknown" not in out.getvalue(), out.getvalue()[-400:])
 except Exception as e:                              # noqa: BLE001
     check("valence / Psi0 kal columns", False, f"{type(e).__name__}: {e}")
+
+print("[PR] pinned room by VOLUME share on a mixed-size chain (9 Dec 2026)")
+# (P)1(D)6 with D at seg_size 0.5 (v 1/8): Q = 1.75, N = 7. The pinned P
+# volume is theta/Q; a count share theta/N (0.43 at theta 3) would pass
+# the check and the solve grind 11300 iterations to a deltamax hint. The
+# message names the volume share.
+PINROOM = """lat : flat : n_layers : 30
+lat : flat : geometry : planar
+lat : flat : lattice_type : hexagonal
+lat : flat : FJC_choices : 5
+lat : flat : lowerbound : surface
+lat : flat : upperbound : mirror
+mon : P : freedom : pinned
+mon : P : pinned_range : 1;1
+mon : D : freedom : free
+mon : D : seg_size : 0.5
+mon : W : freedom : free
+mol : W : composition : (W)1
+mol : W : freedom : solvent
+mol : pol : composition : (P)1(D)6
+mol : pol : freedom : restricted
+mol : pol : theta : {th}
+output : kal : append : false
+kal : mol : pol : theta
+start
+"""
+run_raises("PR pinned P volume 3/1.75 = 1.71 > 1 site: refused before row 0",
+           PINROOM.format(th=3), ValueError,
+           ["mon : P is pinned", "1.71429", "volume share"])
+try:
+    _p = write(PINROOM.format(th=1.5), "pr_ok.in")
+    with contextlib.redirect_stdout(io.StringIO()):
+        runner.run_file(_p, verbose=False)
+    check("PR theta 1.5 (0.86 of the site) still runs", True)
+except Exception as e:                              # noqa: BLE001
+    check("PR theta 1.5 (0.86 of the site) still runs", False, str(e))
 
 print(f"all done ({failures} failure(s))")
 

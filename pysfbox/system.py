@@ -1041,7 +1041,7 @@ class System:
     def _check_pinned_room(self):
         """Refuse an INFEASIBLE pinned start (Invariant 2): when every
         molecule carrying a pinned segment type is restricted, the amount
-        of that segment is fixed (theta x its fraction of the chain) and
+        of that segment is fixed (theta x its volume share of the chain) and
         must fit in the pinned range at phi <= 1. If it does not, no
         solution exists, and the solver used to grind through its whole
         cascade before blaming the step size (9 Oct 2026: teaching
@@ -1069,7 +1069,7 @@ class System:
                     f"mon : {seg.name} is pinned to a range that holds "
                     f"{room:.6g} sites, but the restricted molecule(s) "
                     f"{names} carry {amount:.6g} {seg.name} segments "
-                    f"(theta x the {seg.name} fraction of the chain): no "
+                    f"(theta x the {seg.name} volume share of the chain): no "
                     f"state with phi <= 1 exists. Widen "
                     f"'mon : {seg.name} : pinned_range' or lower theta")
 
