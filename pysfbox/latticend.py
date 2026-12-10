@@ -288,9 +288,13 @@ class LatticeND:
         out[~self.interior] = 0.0
         return out
 
-    def propagate(self, gs, G1, values=None):
+    def propagate(self, gs, G1, values=None, out=None):
         """One chain-propagation step G1 * <gs>. Solid (surface) walls enter
-        as 0 via set_bounds; `values` can pin a frozen surface density."""
+        as 0 via set_bounds; `values` can pin a frozen surface density.
+        `out` (optional): store the result there (Lattice1D's signature)."""
+        if out is not None:
+            out[:] = self.propagate(gs, G1, values)
+            return out
         vals = values
         if vals is None:
             vals = {}

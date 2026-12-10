@@ -496,35 +496,65 @@ class Lattice1D:
     def site_average(self, f_with_bounds):
         """<f>(z): three-point (fjc=1) or (2*fjc+1)-point (fjc>1) weighted
         average over neighbours, interior only."""
-        out = np.zeros(self.M)
+        return self._site_average_into(f_with_bounds, np.empty(self.M))
+
+    def _site_average_into(self, f, out):
+        """site_average written into `out` (length M); the same products
+        and sums in the same order (only the temporaries are saved)."""
         if self.fjc == 1:
-            out[1:-1] = (self.l_1[1:-1] * f_with_bounds[:-2]
-                         + self.l0[1:-1] * f_with_bounds[1:-1]
-                         + self.l1[1:-1] * f_with_bounds[2:])
+            out[0] = out[-1] = 0.0
+            mid = out[1:-1]
+            np.multiply(self.l_1[1:-1], f[:-2], out=mid)
+            mid += self.l0[1:-1] * f[1:-1]
+            mid += self.l1[1:-1] * f[2:]
             return out
-        f, fjc, M = f_with_bounds, self.fjc, self.M
-        for c in range(self.FJC):
-            d = c - fjc                       # neighbour offset
-            if d == 0:
-                out += self.LAM[c] * f
-            elif d > 0:
-                out[:-d] += self.LAM[c][:-d] * f[d:]
-            else:
-                out[-d:] += self.LAM[c][-d:] * f[:d]
+        out[:] = 0.0
+        for dst, lam, src in self._channels():
+            out[dst] += lam * f[src]
         return out
 
+    def _channels(self):
+        """The refined stencil as (out slice, weight row, f slice) per
+        neighbour offset d = c - fjc: out[i] += LAM[c][i] * f[i + d] where
+        both ends stay on the grid. Weight rows are views into LAM, rebuilt
+        if LAM is replaced."""
+        if getattr(self, "_channels_of", None) is not self.LAM:
+            ch = []
+            for c in range(self.FJC):
+                d = c - self.fjc
+                if d == 0:
+                    ch.append((slice(None), self.LAM[c], slice(None)))
+                elif d > 0:
+                    ch.append((slice(None, -d), self.LAM[c][:-d],
+                               slice(d, None)))
+                else:
+                    ch.append((slice(-d, None), self.LAM[c][-d:],
+                               slice(None, d)))
+            self._channel_list, self._channels_of = ch, self.LAM
+        return self._channel_list
+
     def propagate(self, gs, G1, lower_value=0.0, upper_value=None,
-                  bond_w=None):
+                  bond_w=None, out=None):
         """One chain-propagation step: G1 * <gs>. Propagators see solids as
         0 (default lower ghost 0 when lowerbound is a surface; mirror
         otherwise handled by set_bounds default). `bond_w` (planar
         mixed-size chains): a per-BOND stencil from bond_weights() replaces
-        the lattice stencil for this step."""
+        the lattice stencil for this step. `out` (optional, length M, not
+        aliasing gs): write the result there instead of a new array -- the
+        chain sweep's stored row."""
         lv = lower_value if self.lowerbound == "surface" else None
         gb = self.set_bounds(gs, lower_value=lv, upper_value=upper_value)
-        if bond_w is None:
-            return G1 * self.site_average(gb)
-        return G1 * self.bond_average(gb, bond_w)
+        if bond_w is not None:
+            g = self.bond_average(gb, bond_w)
+            g *= G1
+            if out is None:
+                return g
+            out[:] = g
+            return out
+        g = self._site_average_into(gb, np.empty(self.M) if out is None
+                                    else out)
+        g *= G1
+        return g
 
     def bond_weights(self, m):
         """Uniform-projection stencil for a bond of span m grit layers

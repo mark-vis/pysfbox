@@ -1784,21 +1784,21 @@ class Molecule:
         L[first] = ln_applied
         bw = self._bond_w
         for s in order:
+            # the new row is written straight into out[s] (no temporary)
             if bw is None:                # one lattice stencil for all bonds
-                g = lat.propagate(out[s + step], Gseq[s])
+                g = lat.propagate(out[s + step], Gseq[s], out=out[s])
             else:
                 # mixed-size chain: the step into position s crosses bond
                 # min(s, s + step); the stencils are symmetric, so the
                 # forward and backward sweeps use the same weights
                 g = lat.propagate(out[s + step], Gseq[s],
-                                  bond_w=bw[min(s, s + step)])
+                                  bond_w=bw[min(s, s + step)], out=out[s])
             m = g.max()
-            if not np.isfinite(m) or m <= 0:
+            if not 0.0 < m < np.inf:      # also NaN: propagator death
                 raise FloatingPointError(_propagator_death(self.name, s, m))
             if m > BIG or m < 1.0 / BIG:
-                g /= m
+                g /= m                    # rescales the stored row
                 ln_applied += np.log(m)
-            out[s] = g
             L[s] = ln_applied
         return L
 
