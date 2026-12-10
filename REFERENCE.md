@@ -1747,6 +1747,8 @@ Types: `int` → `%d`, `real` → `%.16e`, `string` → printed bare (like Namic
 | `mon` | `theta_<state>` | real | per-state total amount |
 | `mon` | `theta_exc_<state>` | real | per-state excess amount |
 | `mon` | `alpha-<state>`, `alpha_<state>` | real | system-average state fraction θ_state/θ_mon (mean degree of dissociation) |
+| `mon` | `valence` | real | the declared valence of the monomer (0 when none; a multistate monomer's charges are `valence_<state>`), as Namics pushes it; the echo column of a `var : mon-X : scan : valence` |
+| `mon` | `Psi0`, `e.psi0/kT` | real | the fixed potential e·ψ<sub>0</sub>/kT of an electrode segment (Namics' name `Psi0`; `e.psi0/kT` is the input key, the same number), the echo column of a `scan : e.psi0/kT`; NiN with a note on a segment without a fixed potential |
 | `state` | `alphabulk`, `valence`, `phibulk` | real | bulk state fraction / valence / bulk volume fraction |
 | `state` | `theta`, `theta_exc` | real | total / excess amount of the state |
 | any | `<alias>-value` | int/real | value of the named `alias` (echo of a scanned parameter) |

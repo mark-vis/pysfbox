@@ -2104,17 +2104,23 @@ class System:
 
     def chemical_potential(self, mol):
         """SF molecule chemical potential (per kT), bulk reference; cf. Namics
-        System::ComputeMu (uncharged, single-state, pos==M case):
+        System::ComputeMu (pos==M case). The base formula:
 
             mu_i = ln(theta_i / GN_i) + 1
-                   - N_i * sum_k  phibulk_k / N_k                  (over molecules k)
-                   - N_i * sum_{j,k} (chi_jk/2)
+                   - Q_i * sum_k  c_k                              (over molecules k)
+                   - Q_i * sum_{j,k} (chi_jk/2)
                                     * (phibulk_j - f_ij) (phibulk_k - f_ik)
 
-        where f_ij is the fraction of molecule i made of segment type j, phibulk_j
-        the bulk fraction of segment j, and the segment double-sum runs over all
-        segment types (frozen surfaces drop out: their bulk fraction and molecule
-        fraction are both zero).
+        Q_i is the molecular VOLUME (the summed seg_size; = N_i when every
+        segment has size 1, Namics' case), c_k the bulk CHAIN number density
+        of molecule k (`Molecule.bulk_chain_density`: phibulk_k / Q_k, per
+        length for a floating polydisperse molecule), f_ij the volume
+        fraction of molecule i made of segment type j (`_mol_fractions`),
+        phibulk_j the bulk fraction of segment j; the segment double sum runs
+        over the iteration species (frozen surfaces drop out: their bulk
+        fraction and molecule fraction are both zero). Added below: internal
+        states (each state its bulk-fraction share of phibulk_j and f_ij)
+        and the polydisperse pair moment (9 Dec 2026: this text gave N_i).
 
         An ABSENT molecule (free with phibulk 0, restricted with theta 0)
         has mu = -inf (ln 0), printed '-inf' like Namics (oracle-verified;
@@ -2580,6 +2586,24 @@ class System:
                     tot = lat.weighted_sum(s.phi)
                     return "real", (lat.weighted_sum(st.phi) / tot
                                     if tot > 0 else 0.0)
+            # Namics Segment::PushOutput (segment.cpp): `valence` for every
+            # segment (the DECLARED mon valence; a multistate mon's charge
+            # is in valence_<state>) and `Psi0` on a fixed-potential
+            # segment; `e.psi0/kT` (its input key, the scan variable) is the
+            # same number. Until 9 Dec 2026 these printed NiN 'unknown',
+            # also as the echo of their own scans.
+            if prop == "valence":
+                return "real", float(s.valence)
+            if prop in ("Psi0", "e.psi0/kT"):
+                if s.fixed_psi0:
+                    return "real", float(s.psi0)
+                tag = ("psi0_context", name, prop)
+                if tag not in _WARN_NOTES:      # once per input file
+                    _WARN_NOTES.add(tag)
+                    print(f"  note: mon : {name} : {prop} is defined only "
+                          "on a fixed-potential (electrode) segment, "
+                          "mon : X : e.psi0/kT -> NiN")
+                return None, None
             pk = prop.replace(" ", "")           # chi_X / chi-X, like Segment
             if (pk.startswith("chi_") or pk.startswith("chi-")) \
                     and pk[4:] in self.segments:
