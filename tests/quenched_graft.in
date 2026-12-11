@@ -1,9 +1,9 @@
-// QUENCHED GRAFTING regression (PySFBox extension, 2 Sep 2026; theory
-// doc/quenched_grafting_theory.md, anchors tests/manual/quenched_graft_anchors.py).
+// QUENCHED GRAFTING regression (PySFBox extension, 2 Sep 2026; anchors
+// tests/quenched_graft_anchors.py).
 // A small 2D flat POOR-SOLVENT brush array: chains grafted at FIXED sites
 // (grafting : quenched) cannot migrate laterally -- the annealed sibling of
 // this exact case redistributes its graft-segment density by 55% across the
-// range (anchor check 7, the Eleonora sliding observation). Two molecules of
+// range (anchor check 7, the 2-D poor-solvent sliding observation). Two molecules of
 // DIFFERENT lengths share ONE pinned mon type G with different graft_sites
 // (mode (b): one iteration block, per-molecule site assignment); the mon's
 // pinned_range is the union, declared as usual.

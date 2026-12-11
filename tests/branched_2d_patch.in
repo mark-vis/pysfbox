@@ -3,7 +3,7 @@
 // the arms spread laterally -- a genuinely 2D field. The tree propagator is
 // the same message passing as in 1-D on the finite-volume LatticeND stencil;
 // validated by exact reduction to the 1-D star (y-uniform 2D == 1-D at the
-// solver floor, tests/manual/nd_tree_anchors.py). Committed as a
+// solver floor, tests/nd_tree_anchors.py). Committed as a
 // reproducibility reference.
 lat : NN : gradients : 2
 lat : NN : geometry : flat

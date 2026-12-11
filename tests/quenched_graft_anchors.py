@@ -1,7 +1,7 @@
 #!/usr/bin/env python
-"""Quenched-grafting anchors (doc/quenched_grafting_theory.md; PySFBox
-extension, no Namics counterpart -- validation is by independent
-enumeration and exact identities, not the C++ oracle).
+"""Quenched-grafting anchors (the quenched-grafting theory note of the
+development tree; PySFBox extension, no Namics counterpart -- validation
+is by independent enumeration and exact identities, not the C++ oracle).
 
 Checks (each prints its number):
   1  single-site graft_sites quenched == single-site-range annealed pinned:
@@ -475,8 +475,8 @@ for lbl, comp_in, comp_ref in (
                        - sr2.molecules["b"].phi).max()), 1e-14)
     check("9d", f"re-rooting {lbl}: residual dev",
           float(np.abs(g1 - g2).max()), 1e-13)
-# 9e: a comb with a TANDEM backbone (the group-repeat sugar Eleonora's
-# branched brushes use), 1-D, one
+# 9e: a comb with a TANDEM backbone (the group-repeat sugar of the
+# branched 2-D brushes this port was made for), 1-D, one
 # site quenched == annealed
 H9c = """
 lat : NN : n_layers : 30

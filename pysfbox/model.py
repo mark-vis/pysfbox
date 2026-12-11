@@ -1995,9 +1995,9 @@ class Molecule:
         every-step divide+log cost. Returns L, the per-row applied log
         prefactor: true row s = exp(L[s]) * stored row s.
 
-        `seed`/`seed_log` (quenched grafting, theory note
-        section 4; the note is part of the development tree) override the default end-segment seed Gseq[first] with an
-        arbitrary stored row whose true value is exp(seed_log)*seed; the
+        `seed`/`seed_log` (quenched grafting, theory note section 4; the
+        note is part of the development tree) override the default
+        end-segment seed Gseq[first] with an arbitrary stored row whose true value is exp(seed_log)*seed; the
         defaults (None, 0.0) keep the classic path bit-for-bit (0.0 + x is
         exact)."""
         lat, N = self.lat, self.N
