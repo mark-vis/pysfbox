@@ -1,0 +1,60 @@
+// QUENCHED GRAFTING regression (PySFBox extension, 2 Sep 2026; theory
+// doc/quenched_grafting_theory.md, anchors tests/manual/quenched_graft_anchors.py).
+// A small 2D flat POOR-SOLVENT brush array: chains grafted at FIXED sites
+// (grafting : quenched) cannot migrate laterally -- the annealed sibling of
+// this exact case redistributes its graft-segment density by 55% across the
+// range (anchor check 7, the Eleonora sliding observation). Two molecules of
+// DIFFERENT lengths share ONE pinned mon type G with different graft_sites
+// (mode (b): one iteration block, per-molecule site assignment); the mon's
+// pinned_range is the union, declared as usual.
+// NOT oracle-validated (no Namics counterpart): validated by the anchors
+// harness -- single-site == annealed (machine), multi-site == the explicit
+// k-molecule enumeration (1.7e-18 at matched field, 1.3e-13 converged),
+// field-independent graft density theta_s/(Q*L) at 8e-16, Legendre
+// F = GP + sum n*mu at 7e-11 with the GN_eff booking (the kal GN column =
+// exp(sum_s w_s ln(GN_s/w_s)), the quenched effective partition function).
+lat : NN : gradients : 2
+lat : NN : geometry : flat
+lat : NN : n_layers_x : 16
+lat : NN : n_layers_y : 16
+lat : NN : lowerbound_x : surface
+lat : NN : upperbound_x : mirror
+lat : NN : lowerbound_y : mirror
+lat : NN : upperbound_y : mirror
+
+mon : G : freedom : pinned
+mon : G : pinned_range : 1,1;1,14
+mon : A : freedom : free
+mon : W : freedom : free
+mon : A : chi_W : 1.0
+
+mol : brushA : composition : (G)1(A)12
+mol : brushA : freedom : restricted
+mol : brushA : theta : 4
+mol : brushA : grafting : quenched
+mol : brushA : graft_sites : 1,2;1,2 + 1,8;1,8
+
+mol : brushB : composition : (G)1(A)20
+mol : brushB : freedom : restricted
+mol : brushB : theta : 3
+mol : brushB : grafting : quenched
+mol : brushB : graft_sites : 1,13;1,13
+
+mol : W : composition : (W)1
+mol : W : freedom : solvent
+
+newton : n : tolerance : 1e-9
+
+output : kal : append : false
+kal : mol : brushA : theta
+kal : mol : brushA : GN
+kal : mol : brushA : n
+kal : mol : brushB : theta
+kal : mol : brushB : GN
+kal : sys : NN : free_energy
+kal : sys : NN : grand_potential
+
+output : pro : append : false
+pro : mol : brushA : phi
+pro : mol : brushB : phi
+pro : mon : G : phi

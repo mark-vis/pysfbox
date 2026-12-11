@@ -91,7 +91,12 @@ GUARD_SCRIPTS = (("input_guards", "all guards raise"),
                  ("updatpos_skip_guard",
                   "updatpos identity-row skip == former loop, bitwise"),
                  ("site_average_guards",
-                  "1-gradient stencil in place == former form, bitwise"))
+                  "1-gradient stencil in place == former form, bitwise"),
+                 ("quenched_graft_anchors",
+                  "quenched grafting == annealed / enumeration / 1-D, "
+                  "gates"),
+                 ("nd_tree_anchors",
+                  "branched molecules on N-D == 1-D, mass balance"))
 
 
 def _field(v, strings):

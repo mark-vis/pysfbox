@@ -1,0 +1,38 @@
+// Branched molecules on the N-D lattice (8 Sep 2026): a 4-arm star grafted
+// by its core on a PATCH of the lower-x wall (pinned over y = 1..5 only), so
+// the arms spread laterally -- a genuinely 2D field. The tree propagator is
+// the same message passing as in 1-D on the finite-volume LatticeND stencil;
+// validated by exact reduction to the 1-D star (y-uniform 2D == 1-D at the
+// solver floor, tests/manual/nd_tree_anchors.py). Committed as a
+// reproducibility reference.
+lat : NN : gradients : 2
+lat : NN : geometry : flat
+lat : NN : n_layers_x : 24
+lat : NN : n_layers_y : 16
+lat : NN : lowerbound_x : surface
+lat : NN : upperbound_x : mirror
+lat : NN : lowerbound_y : mirror
+lat : NN : upperbound_y : mirror
+mon : X : freedom : pinned
+mon : X : pinned_range : 1,1;1,5
+mon : A : freedom : free
+mon : G : freedom : free
+mon : W : freedom : free
+mon : A : chi_W : 0.5
+mon : G : chi_W : -0.3
+mol : water : composition : (W)1
+mol : water : freedom : solvent
+mol : star : composition : @dend(X,(A)12(G)1,4)
+mol : star : freedom : restricted
+mol : star : theta : 30
+newton : n : tolerance : 1e-9
+output : kal : append : false
+kal : mol : star : theta
+kal : mol : star : GN
+kal : mon : A : theta
+kal : mon : G : theta
+kal : sys : NN : free_energy
+kal : sys : NN : grand_potential
+output : pro : append : false
+pro : mol : star : phi
+pro : mon : G : phi

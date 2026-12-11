@@ -274,7 +274,8 @@ smaller cell or more salt helps.
   - *restricted amount*: each `restricted` molecule integrates to its
     `theta` (relative deviation > 1e-8 refused; the density was lost
     inside the composition law, the propagator-tail case above); also
-    each segment type to its share theta·n_t/N;
+    each segment type to its share theta·n_t/N, and under `grafting :
+    quenched` each graft site to its share theta·L_s/ΣL;
   - *bulk*: the per-segment bulk volume fractions sum to 1; with a
     `neutralizer` the bulk is electroneutral; the bulk state fractions
     satisfy every declared `reaction` pK and sum to 1 per mon (all to
@@ -514,9 +515,12 @@ ignores the keyword, like Namics.
 
 ### Notes
 
-- The N-D lattice path covers **neutral, linear, flexible** chains only.
-  Charged (`valence`/`e.psi0`), branched
-  molecules require `gradients : 1` and raise otherwise.
+- The N-D lattice path covers **neutral, flexible** chains, linear and
+  **branched** (the tree propagator runs on the N-D stencil; validated by
+  exact reduction of a y-uniform 2-D run to the 1-D one,
+  `tests/nd_tree_anchors.py`), with annealed or quenched grafting.
+  Charged systems (`valence`/`e.psi0`) and polydisperse chains require
+  `gradients : 1` and raise otherwise.
 - `bondlength` matters only when the system is charged; for neutral systems it
   is ignored.
 
@@ -764,6 +768,8 @@ an unknown monomer raises `mol <name>: unknown mon '<mon>'`.
 | `dispersity` | real ≥ 1 | `1.0` | one-pass polydispersity PDI = M<sub>w</sub>/M<sub>n</sub> of the largest block (see Polydispersity below) |
 | `distribution` | `schulz_zimm`, `lognormal`, `normal`/`gaussian`, `poisson`, `flory` | `schulz_zimm` | the length-distribution family (see Polydispersity below); `poisson`/`flory` have a determined PDI and make the chain polydisperse by the keyword alone |
 | `tail_tolerance` | real in (0, 1) | — (window 6·M<sub>n</sub>+60) | size the length window so at most this fraction of the distributed block's WEIGHT lies beyond it (e.g. `1e-8`); for fat tails (PDI → 2), see Polydispersity below |
+| `grafting` | `annealed`, `quenched` | `annealed` | `quenched` fixes the amount at **each graft site** (per-site normalisation θ<sub>s</sub>/GN(s)) instead of one shared θ/GN over the pinned range — graft points cannot migrate laterally (see Quenched grafting below); linear and branched monodisperse molecules (the graft segment may sit anywhere in a branched composition). The default keeps every existing input bit-for-bit |
+| `graft_sites` | `<box>[+<box>+...]` | pinned mon's full range | the graft sites of a `quenched` molecule, a union of interior boxes in the lattice's range grammar (1-gradient `z` / `zlo;zhi` in physical layers; N-D `xlo,ylo[,zlo];xhi,yhi[,zhi]`). Must lie inside the pinned mon's `pinned_range`, else `ValueError`; declaring it with annealed grafting also raises |
 
 `N` is the total number of segments in the chain (the sum over the composition).
 Whitespace inside a composition is ignored, and the `#X#` alias mechanism is
@@ -819,8 +825,9 @@ group first — e.g. `((O)1(C)2)5` → `(O)1(C)2` repeated 5 times (the surfacta
 ### Composition — branched architectures
 
 Branched syntax triggers the tree parser (`parse_architecture`). Branched
-molecules require `gradients : 1` (1-gradient lattice); on a 2D/3D lattice they
-raise `branched architectures need gradients : 1`.
+molecules run on every 1-gradient geometry and on the 2-D/3-D lattices (the
+same message passing on the N-D finite-volume stencil; regression
+`tests/branched_2d_patch.in`, a star grafted on a wall patch).
 
 **Bracket side chains** — `[...]` attaches a side chain to the *preceding*
 segment; the backbone continues after the bracket. Brackets nest, and multiple
@@ -1098,6 +1105,69 @@ polymer), `tests/varsize_ions.in` (polyelectrolyte with small salt ions),
 `FJC_choices : 5`), `tests/varsize_chain.in` / `varsize_chain_uniform.in`
 (mixed-size chains), `tests/varsize_poly_brush.in` (two grafted
 populations, one Schulz–Zimm, in a binary sized solvent).
+
+### Quenched grafting — `grafting` / `graft_sites` (PySFBox extension)
+
+`mon : G : freedom : pinned` + `pinned_range` is **annealed** grafting: one
+normalisation θ/GN over the whole range, so graft points are laterally
+mobile — on a 2D lattice in a poor solvent, pinned brushes "slide" along the
+surface and clump. `mol : X : grafting : quenched` fixes the amount at each
+graft site instead:
+
+```
+mon : G     : freedom     : pinned
+mon : G     : pinned_range : 1,1;1,14
+mol : brush : composition : (G)1(A)50
+mol : brush : freedom     : restricted
+mol : brush : theta       : 10
+mol : brush : grafting    : quenched
+mol : brush : graft_sites : 1,2;1,2 + 1,8;1,8
+```
+
+Semantics and conventions:
+
+- Graft sites are FREE sites: a `pinned_range` drawn around a frozen particle
+  (the shell of a voxel rod) overlaps the frozen core, and the default site
+  set drops the core's sites (an explicit `graft_sites` box that names a
+  frozen site raises).
+- Per-site amounts are **uniform areal**: θ<sub>s</sub> = θ · L(s)/∑L over
+  the graft sites (= θ/#sites on flat lattices, volume-weighted on curved
+  ones). The graft-segment density at site s is exactly θ<sub>s</sub>/(Q·L(s)),
+  independent of the field — quenched graft points cannot migrate by
+  construction.
+- **Branched molecules**: a quenched graft on a star, comb or bracketed tree
+  works the same way — the graft segment becomes the root of the
+  architecture tree (any position in the composition string, e.g.
+  `(A)1[(A)2](A)2(G)1`), the per-site GN(s) is read off the root's up
+  message and the site weights enter as the root's down message. Exactly
+  one pinned segment per tree. Regression `tests/branched_quenched_rods.in`
+  (branched grafts on two frozen rods, 2-D).
+- Cost = the annealed cost: one forward + one backward pass; the per-site
+  partition functions GN(s) are read off one shared backward sweep.
+- The kal `mol : X : GN` column prints the quenched **effective** partition
+  function exp(∑<sub>s</sub> w<sub>s</sub> ln(GN(s)/w<sub>s</sub>)), which
+  feeds the unchanged F/μ expressions (Legendre F = Ω + ∑nμ closes); for a
+  single graft site it equals the annealed GN exactly.
+- The molecule must be `restricted` and **monodisperse**, with exactly
+  **one** pinned segment occurring once; on a linear chain it must be
+  terminal (first or last). A polydisperse quenched molecule
+  (`dispersity`/`distribution`), a quenched molecule in a `delta_molecules`
+  pair, and mixed segment sizes raise `NotImplementedError`.
+
+**Recipe — replace k pinned molecules by one quenched molecule.** The old
+exact workaround for immobile graft points (one pinned mon type + one
+restricted molecule per graft site) costs one iteration M-block per site.
+One quenched molecule with `graft_sites : s1 + s2 + ...` is the identical
+physics (validated against that enumeration at ~1e-13) at **one** iteration
+block for the shared pinned mon — anchors: `tests/quenched_graft_anchors.py`
+(single site == annealed, several sites == the k-molecule enumeration, the
+field-independent graft density, 2-D == 1-D, re-rooted trees, the gates).
+
+**Mode (b) — realization studies.** Several molecules may share ONE pinned
+mon type with different `graft_sites` (declare the mon's `pinned_range` as
+the union): e.g. one monodisperse length per site is an ensemble-polydisperse
+brush at a fixed site assignment, still with a single pinned iteration
+block. `tests/quenched_graft.in` carries two lengths on one mon this way.
 
 ### See also
 

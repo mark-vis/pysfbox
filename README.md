@@ -106,8 +106,15 @@ byte for byte. Details: REFERENCE.md, "The `.sfbz` container"; module
   architectures** — bracket side chains `(C)18[(O)1](O)1...` (nestable;
   several `[..][..]` on one node), symmetric dendrimers/stars
   `@dend(X,(A)200(G)1,5)`, combs `@comb((B)10;B,(A)25,(B)9,100;(B)1)`, and
-  group-repeat sugar `(C)12((O)1(C)2)5(O)1`, on any 1-gradient geometry;
+  group-repeat sugar `(C)12((O)1(C)2)5(O)1`, on any 1-gradient geometry
+  and on the 2D/3D lattices;
   `freedom` free (`phibulk`), restricted (`n` or `theta`), solvent.
+- **Quenched grafting** (PySFBox extension): `mol : X : grafting : quenched`
+  (+ optional `graft_sites`) fixes the amount at each graft site instead of
+  one normalisation over the whole pinned range, so graft points cannot
+  migrate laterally (annealed grafts slide and clump on a 2D lattice in a
+  poor solvent). Linear and branched monodisperse molecules, 1-gradient and
+  2D/3D; validated against the explicit one-molecule-per-site enumeration.
 - **Polydispersity** (PySFBox extension): `mol : X : dispersity : 1.3`
   distributes the length of a linear chain's largest block and solves the
   whole length distribution in ONE forward + ONE backward pass (cost
@@ -270,10 +277,11 @@ architectures, initial-guess files, and mesodyn/cleng/teng/micro/bate calculatio
 The **one-gradient** path (planar / cylindrical / spherical, including
 `FJC_choices` refinement) covers the full feature set above. The **two- and
 three-gradient** lattices — 2D flat, 2D cylindrical (r,z), 3D flat, as in
-Namics — currently cover neutral linear chains on `simple_cubic`; charged,
-branched and polydisperse systems, and chains of mixed segment sizes, there
-need `gradients : 1`. Curved fixed-potential
-electrodes, and fixed-potential electrodes at `FJC_choices > 3`, raise.
+Namics — currently cover neutral flexible chains, linear and branched, on
+`simple_cubic` (annealed or quenched grafting); charged and polydisperse
+systems, and chains of mixed segment sizes, there need `gradients : 1`.
+Curved fixed-potential electrodes, and fixed-potential electrodes at
+`FJC_choices > 3`, raise.
 For weak charges, unbalanced reactions and states on frozen monomers are
 rejected (the latter also in Namics).
 
