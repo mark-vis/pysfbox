@@ -59,7 +59,11 @@ source checkout without installing, `python -m pysfbox` is the same runner.)
 - Passing **several files runs them in one process** (`for path in args: run_file(path)`),
   each announced with `== <path>`.
 - **`-j[N]` runs independent files in parallel**, one file per worker process
-  (each writes its own `.kal`/`.pro`, byte-identical to a run on its own). A
+  (each writes its own `.kal`/`.pro`; on macOS with Accelerate and the
+  default thread setting byte-identical to a run on its own, with other BLAS
+  libraries such as OpenBLAS or MKL, whose sums depend on the thread count,
+  equal to the convergence floor, ~1e-8 relative, and a stiff input may take
+  another solver path to the same state). A
   bare `-j` uses every CPU of a Slurm allocation (`SLURM_CPUS_PER_TASK`, else
   a single-valued `SLURM_JOB_CPUS_PER_NODE`; never more than the CPUs the
   process is bound to) and otherwise the CPUs this
@@ -72,6 +76,10 @@ source checkout without installing, `python -m pysfbox` is the same runner.)
   one BLAS/OpenMP thread each (`OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`,
   `MKL_NUM_THREADS`, `VECLIB_MAXIMUM_THREADS`, `NUMEXPR_NUM_THREADS` set to 1
   unless you set them yourself), so N workers do not start N × cores threads.
+  On macOS `VECLIB_MAXIMUM_THREADS` is set to 2 instead: a single-threaded
+  Accelerate matrix product rounds differently from the default
+  multithreaded one on large lattices, and two threads keep a worker's
+  arithmetic identical to the serial run at no measurable cost.
 - **On a cluster** run one Slurm job that asks for many CPUs and passes all
   files to one `-j` (`#SBATCH --cpus-per-task=32` + `pysfbox -j *.in`) rather
   than one tiny job per file: the scheduler overhead and the per-process start

@@ -345,7 +345,11 @@ run unchanged on the compiled Namics — compatibility works in both directions.
 
 Independent inputs (ladders, parameter grids, many particles) parallelise
 across processes with `-j`: each file runs in its own worker and writes its
-own `.kal`/`.pro`, identical to a run on its own. On a Slurm cluster, submit
+own `.kal`/`.pro`. On macOS (Accelerate) with the default thread setting
+these are byte-identical to a run on its own; with other BLAS libraries
+(OpenBLAS, MKL: their sums depend on the thread count) they agree to the
+convergence floor (~1e-8 relative), and a stiff input may take another
+solver path to the same state. On a Slurm cluster, submit
 ONE job that asks for many CPUs and hands all files to one `-j`, instead of
 one tiny job per file:
 
@@ -363,7 +367,11 @@ one stderr line reports the number and its source. A worker killed by the
 scheduler's memory limit fails the files it had not finished instead of
 hanging the job until its wall time. Workers are fresh `spawn` processes with
 one BLAS/OpenMP thread each (unless you set `OMP_NUM_THREADS` and friends
-yourself), so the cores are not oversubscribed. Use a job array only for sets
+yourself), so the cores are not oversubscribed. The exception is macOS
+Accelerate (`VECLIB_MAXIMUM_THREADS`), which gets two: a single-threaded
+Accelerate matrix product rounds differently from the default
+multithreaded one on large lattices, and two threads keep the worker's
+arithmetic identical to a serial run at no measurable cost. Use a job array only for sets
 too large for one node, with each array task running `-j` on its share of the
 files.
 
