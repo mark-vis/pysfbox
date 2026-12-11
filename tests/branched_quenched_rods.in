@@ -1,0 +1,68 @@
+// QUENCHED GRAFTING ON A BRANCHED MOLECULE (PySFBox extension; theory
+// section 9 of the quenched-grafting note in the development tree): two
+// polymer-grafted rods seen end-on as 3x3-voxel frozen cores on a
+// y-periodic 2D flat lattice, near contact (gap 2 b), with BRANCHED grafts
+// (G)1(A)2[(A)2](A)1 quenched on the free sites of a 5x5 box around each
+// core (the frozen core sites are dropped from the graft-site set), free
+// tetramers in an athermal monomeric solvent. The graft node is the ROOT of
+// the architecture tree: the per-site partition function
+// GN(s) = L(s) up[root](s) is read off the up sweep and the root's DOWN
+// message carries the site weights (theta_s/N)/GN(s). brush2 is written
+// pinned-LAST, so the re-rooting path is covered too. The box-range twin of
+// the development tree's tests/branched_quenched_2d.in (which uses sphere
+// ranges). NOT oracle-validated (no Namics counterpart); guarded by
+// tests/quenched_graft_anchors.py checks 9a-9h (single site == annealed,
+// three sites == the 3-molecule enumeration, the field-independent root
+// density theta_s/(N L), re-rooting). Reference written by the development
+// tree and reproduced byte for byte by this package.
+lat : 2d : gradients : 2
+lat : 2d : geometry : flat
+lat : 2d : n_layers_x : 24
+lat : 2d : n_layers_y : 14
+lat : 2d : lowerbound_y : periodic
+lat : 2d : upperbound_y : periodic
+lat : 2d : lattice_type : simple_cubic
+
+mon : W  : freedom : free
+mon : A  : freedom : free
+mon : G1 : freedom : pinned
+mon : G1 : pinned_range : 6,5;10,9
+mon : G2 : freedom : pinned
+mon : G2 : pinned_range : 11,5;15,9
+mon : C1 : freedom : frozen
+mon : C1 : frozen_range : 7,6;9,8
+mon : C2 : freedom : frozen
+mon : C2 : frozen_range : 12,6;14,8
+
+mol : water  : composition : (W)1
+mol : water  : freedom : solvent
+mol : free   : composition : (A)4
+mol : free   : freedom : free
+mol : free   : phibulk : 0.3
+mol : brush1 : composition : (G1)1(A)2[(A)2](A)1
+mol : brush1 : freedom : restricted
+mol : brush1 : theta : 6
+mol : brush1 : grafting : quenched
+mol : brush2 : composition : (A)1[(A)2](A)2(G2)1
+mol : brush2 : freedom : restricted
+mol : brush2 : theta : 6
+mol : brush2 : grafting : quenched
+
+newton : isaac : tolerance : 1e-9
+
+output : kal : append : false
+kal : mol : brush1 : theta
+kal : mol : brush1 : GN
+kal : mol : brush1 : mu
+kal : mol : brush2 : mu
+kal : mon : G1 : theta
+kal : mon : G2 : theta
+kal : mol : free : theta_exc
+kal : sys : NN : free_energy
+kal : sys : NN : grand_potential
+output : pro : append : false
+pro : mol : brush1 : phi
+pro : mol : brush2 : phi
+pro : mon : G1 : phi
+pro : mon : G2 : phi
+start

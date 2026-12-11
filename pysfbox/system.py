@@ -36,8 +36,9 @@ PLATEAU_FLAT = 5e-3
 
 # System._audit_solution (the post-solve input audit): a restricted
 # molecule's converged profile must integrate to its theta -- and each of its
-# segment types to its share -- to this relative accuracy (the composition
-# law makes it exact up to rounding, ~1e-13 in practice)
+# segment types to its share, each quenched graft site to its own -- to this
+# relative accuracy (the composition law makes it exact up to rounding,
+# ~1e-13 in practice)
 THETA_ACCOUNTING_RTOL = 1e-8
 # bulk closure / bulk electroneutrality / bulk reaction equilibria: closed
 # forms evaluated at machine precision, so a deviation above this is a
@@ -58,7 +59,8 @@ class InputAuditError(RuntimeError):
 
 class MassAccountingError(InputAuditError):
     """The audit's amount checks: a restricted molecule's profile does not
-    integrate to its amount (theta, or a segment type's share of it)."""
+    integrate to its amount (theta, a segment type's share of it, or a
+    quenched graft site's share)."""
 
 
 class NegativeDensityError(InputAuditError):
@@ -561,16 +563,12 @@ class System:
             raise ValueError("no 'mol' blocks found")
 
         # ---- 2D/3D scope guards ------------------------------------------
-        # the N-D lattice path (LatticeND) covers NEUTRAL, LINEAR, FLEXIBLE
-        # chains; the tree (branched) and charged-Poisson machinery is
-        # 1-gradient only for now, so refuse those combinations rather than
-        # run them on the wrong stencil.
-        if lat.gradients > 1:
-            for m in self.molecules.values():
-                if getattr(m, "tree", None) is not None:
-                    raise NotImplementedError(
-                        f"mol {m.name}: branched architectures need gradients "
-                        ": 1 (the N-D tree propagator is not implemented)")
+        # the N-D lattice path (LatticeND) covers NEUTRAL, FLEXIBLE chains,
+        # linear and BRANCHED (the tree sweeps are stencil algebra; validated
+        # by exact reduction to 1-D, tests/nd_tree_anchors.py), with
+        # annealed or quenched grafting. Polydisperse chains are refused where
+        # the Molecule is built; the charged-Poisson machinery is 1-gradient
+        # only (refused below).
 
         # solvent fills the bulk
         solvents = [m for m in self.molecules.values()
@@ -909,6 +907,14 @@ class System:
                     raise ValueError(
                         f"delta_molecules: molecule '{nm}' not found")
             self.delta_molecules = tuple(self.molecules[nm] for nm in names)
+            for dm in self.delta_molecules:
+                if dm.quenched:
+                    raise NotImplementedError(
+                        f"mol {dm.name}: a QUENCHED molecule cannot be a "
+                        "delta_molecules member (the constraint-field "
+                        "booking assumes the annealed normalisation; not "
+                        "yet derived for per-site quenched amounts) -- use "
+                        "grafting : annealed for the delta pair")
             ratio = sys_last("phi_ratio")
             if ratio is None:
                 raise ValueError(
@@ -3234,7 +3240,8 @@ class System:
         What is checked, and why each is NOT implied by the residual
         (requirements the residual DOES imply are not re-checked):
           amounts       restricted theta; each segment type's share
-                        theta*n_t/N -- the composition law makes these
+                        theta*n_t/N; each quenched graft site's share
+                        theta*L_s/sum L -- the composition law makes these
                         exact for ANY field, the residual never sees them
                         (alpha absorbs a lost density)
           bulk          sum of the per-segment bulk split = 1; bulk
@@ -3281,8 +3288,9 @@ class System:
         tail underflows) and the overflow guard at the exact per-row bound,
         which only a wild transient reaches. The same identity fixes each
         segment type's share (theta n_t / N: a density moved between types
-        leaves theta intact). m.theta is the value the composition law was
-        given -- the input theta, or a var/search step's value -- so solver
+        leaves theta intact) and, under quenched grafting, each graft site's
+        share (the weighted seed). m.theta is the value the composition law
+        was given -- the input theta, or a var/search step's value -- so solver
         roles need no exemption."""
         lat = self.lat
         cause = ("The likely cause is a chain whose statistical weight "
@@ -3334,6 +3342,27 @@ class System:
                         "of theta). Density moved between segment types "
                         "inside the composition law. " + cause,
                         MassAccountingError)
+            if m.quenched:
+                pin = (m.seq[-1] if m._graft_rev else m.seq[0]).name
+                idx = m._graft_idx
+                rho = np.asarray(m.phi_per_seg[pin], dtype=float).ravel()
+                Ls = np.asarray(lat.L, dtype=float).ravel()
+                got = Ls[idx] * rho[idx]
+                want = (m.theta * self.segments[pin].size / m.Q
+                        * Ls[idx] / Ls[idx].sum())
+                elsewhere = float(np.sum(Ls * rho)) - float(got.sum())
+                bad = np.abs(got - want) > tol
+                if np.any(bad) or not abs(elsewhere) <= tol:
+                    k = int(np.argmax(np.abs(got - want)))
+                    self._audit_fail(
+                        "quenched graft amount",
+                        f"mol {m.name}: quenched grafting fixes the amount "
+                        f"at EACH graft site, but graft site (flat index "
+                        f"{int(idx[k])}) holds {got[k]:.10g} of the graft "
+                        f"segment {pin} instead of {want[k]:.10g}, and "
+                        f"{elsewhere:.3g} sits off the graft sites. The "
+                        "weighted seed of the quenched sweep lost its "
+                        "normalisation. " + cause, MassAccountingError)
 
     def _audit_bulk(self):
         """Bulk closure, bulk electroneutrality (neutralizer declared) and

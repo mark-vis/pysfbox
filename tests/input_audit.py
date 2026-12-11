@@ -8,7 +8,8 @@ loss -- is tests/mass_accounting_guard.py.
     python tests/input_audit.py        (~3 s)
 
 1. NEGATIVE CONTROLS: representative suite inputs (two grafted linear
-   brushes, a branched restricted star, a 2-D grafted patch, a weak-charge
+   brushes, a branched restricted star, a 2-D grafted patch, quenched
+   2-D brushes (linear and branched), a weak-charge
    sphere with reactions + neutralizer, a fixed-psi0 electrode, a charged
    cylinder, a refined charged sphere) solve and the audit is silent --
    also re-run by hand with the stored residual. (Every suite input runs
@@ -16,7 +17,9 @@ loss -- is tests/mass_accounting_guard.py.
    negative control.)
 2. POSITIVE CONTROLS, one per check, on a converged state:
    restricted amount (m.theta off by 1e-6), segment amount (density moved
-   between two segment types of a chain, theta intact), bulk closure (one
+   between two segment types of a chain, theta intact), quenched graft
+   amount (graft-segment density moved between two graft sites, total
+   intact), bulk closure (one
    segment's bulk split +1e-6), bulk electroneutrality (bulk charge moved
    between Na and Cl at fixed total volume), bulk reaction equilibrium
    (alphabulk moved between two states at fixed sum; pK changed after the
@@ -111,7 +114,8 @@ def silent(label, fn):
 
 NEG = ["two_brushes_quick.in", "branched_star.in", "brush2d_flat.in",
        "charged_weak_sphere.in", "edl_fixed_psi.in", "charged_cylinder.in",
-       "charged_sphere_fjc.in"]
+       "charged_sphere_fjc.in", "quenched_graft.in",
+       "branched_quenched_rods.in"]
 
 print("1. negative controls (solve + audit silent)")
 STATES = {}
@@ -256,6 +260,24 @@ expect("segment amount (tree): density moved A -> G, theta intact",
        "mol star, mon ")
 m.phi_per_seg["A"], m.phi_per_seg["G"] = pA, pG
 silent("star state restored passes", lambda: s._audit_solution(g))
+
+# quenched graft amount: move graft-segment density between two sites
+s, x = STATES["quenched_graft.in"]
+g = g_at(s, x)
+m = s.molecules["brushA"]
+pG = m.phi_per_seg["G"].copy()
+i0, i1 = (int(i) for i in m._graft_idx[:2])
+Lr = np.asarray(s.lat.L, dtype=float).ravel()
+pG2 = pG.copy()
+dd = 1e-4 * pG[i0] * Lr[i0]
+pG2[i0] -= dd / Lr[i0]
+pG2[i1] += dd / Lr[i1]
+m.phi_per_seg["G"] = pG2
+expect("quenched graft amount: G moved between graft sites (total intact)",
+       lambda: s._audit_amounts(), MassAccountingError,
+       "[quenched graft amount]", "mol brushA")
+m.phi_per_seg["G"] = pG
+silent("quenched state restored passes", lambda: s._audit_solution(g))
 
 # bulk electroneutrality + reactions (weak sphere: neutralizer Na, Cl free)
 s, x = STATES["charged_weak_sphere.in"]

@@ -1041,10 +1041,58 @@ def onepass_free(lat, GF_pre, GB, Gterm, f, phibulk, pre_mons, bmon,
     return per, c
 
 
+def _parse_graft_sites(lat, txt, mol_name):
+    """Parse `mol : X : graft_sites : <box>[+<box>+...]` into a float site
+    mask, the union of interior boxes (quenched grafting, theory note
+    section 7). Each '+'-separated box uses
+    the lattice's existing range grammar: 1-gradient 'z' or 'zlo;zhi' in
+    physical layers (fjc-scaled exactly like pinned_range); N-D the
+    LatticeND box grammar 'xlo,ylo[,zlo];xhi,yhi[,zhi]' via parse_range
+    (interior masks only -- the wall-face detection is a frozen-wall
+    concern, ignored here). Wall keywords (lowerbound/upperbound) are
+    rejected: graft sites are interior sites."""
+    mask = np.zeros(lat.M)
+    for box in str(txt).split("+"):
+        box = box.strip()
+        if not box:
+            raise ValueError(
+                f"mol {mol_name}: empty box in graft_sites '{txt}' "
+                "(grammar: <box>[+<box>+...])")
+        if getattr(lat, "gradients", 1) > 1:
+            bmask, _face = lat.parse_range(box)
+            bmask = np.asarray(bmask, dtype=float).ravel()
+            if not np.any(bmask > 0):
+                raise ValueError(
+                    f"mol {mol_name}: graft_sites box '{box}' selects no "
+                    "interior sites ('lowerbound'/'upperbound' are wall "
+                    "faces, not graft sites; use the box grammar "
+                    "'xlo,ylo[,zlo];xhi,yhi[,zhi]')")
+            mask = np.maximum(mask, bmask)
+            continue
+        r = box.lower().rstrip(";")   # tolerate a trailing ';' like Namics
+        try:
+            if ";" in r:
+                lo, hi = (int(v) for v in r.split(";"))
+            else:
+                lo = hi = int(r)
+        except ValueError:
+            raise ValueError(
+                f"mol {mol_name}: cannot parse graft_sites box '{box}' "
+                "(1-gradient grammar: 'z' or 'zlo;zhi', physical layers)")
+        fjc = lat.fjc
+        if not 1 <= lo <= hi <= lat.MX // fjc:
+            raise ValueError(
+                f"mol {mol_name}: graft_sites box '{box}' out of bounds "
+                f"(layers 1..{lat.MX // fjc})")
+        mask[lo * fjc:(hi + 1) * fjc] = 1.0
+    return mask
+
+
 class Molecule:
     def __init__(self, name, params, segments, lat, composition):
         self.name = name
         self.lat = lat
+        self._segments = segments      # the segment table (quenched sites)
         # a molecule without its freedom, or a free/restricted one without
         # its amount, used to default to an EMPTY molecule -- every output
         # then described the system without it, silently (review 6 Oct
@@ -1085,50 +1133,7 @@ class Molecule:
             comp = _expand_group_sugar(comp)
         self.tree = parse_architecture(comp, segments, name)
         if self.tree is not None:
-            # branched: flatten once (pre-order; parents before children)
-            nodes, kids = [], []
-            stack = [self.tree]
-            while stack:
-                nd = stack.pop()
-                idx = len(nodes)
-                nodes.append(nd)
-                kids.append([])
-                stack.extend(reversed(nd.children))
-            # rebuild child index lists from object identity, in one pass
-            pos_of = {id(nd): i for i, nd in enumerate(nodes)}
-            for i, nd in enumerate(nodes):
-                kids[i] = [pos_of[id(c)] for c in nd.children]
-            self._tree_nodes = nodes
-            self._tree_kids = kids
-            # subtree equivalence classes for the up-sweep: two nodes with the
-            # same (mon, child-class...) signature have identical up messages
-            # for ANY field, so each class is computed once and shared (the
-            # degeneracy memoisation Namics gets from raising <arm> to the
-            # functionality -- here for arbitrary repeated subtrees, e.g. the
-            # identical teeth of a comb). Children before parents, so child
-            # classes exist when a parent's signature is formed.
-            sig_class, self._up_class = {}, [0] * len(nodes)
-            for i in range(len(nodes) - 1, -1, -1):
-                sig = (nodes[i].mon,
-                       tuple(self._up_class[c] for c in kids[i]))
-                self._up_class[i] = sig_class.setdefault(sig, i)
-            # subtree sizes (pre-order => each subtree is the contiguous
-            # index range [i, i+size[i])) and class multiplicities, for the
-            # down-sweep aggregation of repeated subtrees
-            size = [1] * len(nodes)
-            for i in range(len(nodes) - 1, -1, -1):
-                for c in kids[i]:
-                    size[i] += size[c]
-            self._subtree_size = size
-            cnt = {}
-            for r in self._up_class:
-                cnt[r] = cnt.get(r, 0) + 1
-            self._up_class_count = cnt
-            self.seq = [segments[nd.mon] for nd in nodes]
-            counts = {}
-            for nd in nodes:
-                counts[nd.mon] = counts.get(nd.mon, 0) + 1
-            self.blocks = list(counts.items())
+            self._index_tree()          # pre-order arrays, classes, seq
         else:
             self.blocks = parse_composition(comp)
             self.seq = []  # segment object per chain position s = 0..N-1
@@ -1296,6 +1301,201 @@ class Molecule:
             raise NotImplementedError(
                 f"mol {name}: ring molecules (mol : {name} : ring : true) "
                 "are not supported in PySFBox; use the C++ Namics")
+
+        # ---- quenched grafting (PySFBox extension, 2 Sep 2026; theory:
+        # the quenched-grafting theory note) ---------------------
+        # `mol : X : grafting : quenched` fixes the amount at EACH graft
+        # site with a per-site normalisation theta_s/GN(s) instead of one
+        # shared theta/GN over the pinned range -- graft points cannot
+        # migrate laterally (the annealed 2D poor-solvent "sliding" fix).
+        # Default 'annealed' keeps every existing input bit-for-bit.
+        graft = str(last(params, "grafting", "annealed")).strip().lower()
+        if graft not in ("annealed", "quenched"):
+            raise ValueError(
+                f"mol {name}: grafting '{graft}' not recognized "
+                "(use 'quenched' or 'annealed')")
+        self.quenched = graft == "quenched"
+        sites_txt = last(params, "graft_sites")
+        if sites_txt is not None and not self.quenched:
+            raise ValueError(
+                f"mol {name}: graft_sites requires grafting : quenched "
+                "(annealed pinning uses the mon's pinned_range; silently "
+                "ignoring a declared site list would be wrong numbers)")
+        if self.quenched:
+            self._setup_quenched(sites_txt)
+
+    def _index_tree(self):
+        """Flatten the architecture tree rooted at self.tree into the
+        pre-order arrays the propagators walk (parents before children),
+        plus the up-sweep equivalence classes, subtree sizes and class
+        multiplicities; also sets seq/blocks from the node list. Called at
+        construction and again after a quenched re-rooting."""
+        segments = self._segments
+        nodes, kids = [], []
+        stack = [self.tree]
+        while stack:
+            nd = stack.pop()
+            nodes.append(nd)
+            kids.append([])
+            stack.extend(reversed(nd.children))
+        # rebuild child index lists from object identity, in one pass
+        pos_of = {id(nd): i for i, nd in enumerate(nodes)}
+        for i, nd in enumerate(nodes):
+            kids[i] = [pos_of[id(c)] for c in nd.children]
+        self._tree_nodes = nodes
+        self._tree_kids = kids
+        # subtree equivalence classes for the up-sweep: two nodes with the
+        # same (mon, child-class...) signature have identical up messages
+        # for ANY field, so each class is computed once and shared (the
+        # degeneracy memoisation Namics gets from raising <arm> to the
+        # functionality -- here for arbitrary repeated subtrees, e.g. the
+        # identical teeth of a comb). Children before parents, so child
+        # classes exist when a parent's signature is formed.
+        sig_class, self._up_class = {}, [0] * len(nodes)
+        for i in range(len(nodes) - 1, -1, -1):
+            sig = (nodes[i].mon,
+                   tuple(self._up_class[c] for c in kids[i]))
+            self._up_class[i] = sig_class.setdefault(sig, i)
+        # subtree sizes (pre-order => each subtree is the contiguous
+        # index range [i, i+size[i])) and class multiplicities, for the
+        # down-sweep aggregation of repeated subtrees
+        size = [1] * len(nodes)
+        for i in range(len(nodes) - 1, -1, -1):
+            for c in kids[i]:
+                size[i] += size[c]
+        self._subtree_size = size
+        cnt = {}
+        for r in self._up_class:
+            cnt[r] = cnt.get(r, 0) + 1
+        self._up_class_count = cnt
+        self.seq = [segments[nd.mon] for nd in nodes]
+        counts = {}
+        for nd in nodes:
+            counts[nd.mon] = counts.get(nd.mon, 0) + 1
+        self.blocks = list(counts.items())
+
+    def _reroot_tree(self, new_root):
+        """Re-root the architecture tree at pre-order node `new_root`
+        (quenched grafting on a branched molecule, theory section 9: the
+        graft segment must be the root; a tree's partition function and
+        densities do not depend on the choice of root). Parent pointers are
+        flipped along the path from the old root; each node keeps its
+        original children order, with the former parent appended last."""
+        nodes, kids = self._tree_nodes, self._tree_kids
+        parent = [-1] * len(nodes)
+        for i, ks in enumerate(kids):
+            for c in ks:
+                parent[c] = i
+        new = [TreeSeg(nd.mon) for nd in nodes]
+        stack = [(new_root, -1)]
+        while stack:
+            i, came_from = stack.pop()
+            nbrs = list(kids[i]) + ([parent[i]] if parent[i] >= 0 else [])
+            for j in nbrs:
+                if j != came_from:
+                    new[i].children.append(new[j])
+                    stack.append((j, i))
+        self.tree = new[new_root]
+        self._index_tree()
+
+    def _setup_quenched(self, sites_txt):
+        """Validate and prepare quenched grafting (theory doc sections 4-7):
+        exactly one pinned segment, terminal (first or last -- last is
+        handled by reversing the sequence); the graft-site mask defaults to
+        the pinned mon's full range and must lie inside it; site indices,
+        L-weights and the effective (possibly reversed) type runs are
+        precomputed here."""
+        lat, name = self.lat, self.name
+        if self.freedom != "restricted":
+            raise NotImplementedError(
+                f"mol {name}: grafting : quenched needs freedom : "
+                f"restricted (got '{self.freedom}'); a quenched brush "
+                "declares its amount")
+        if self.poly:
+            raise NotImplementedError(
+                f"mol {name}: grafting : quenched with a polydisperse chain "
+                "(dispersity > 1 or a distribution) is not supported in "
+                "this release; quenched grafting takes monodisperse "
+                "molecules (several molecules of different lengths may "
+                "share one pinned mon, each with its own graft_sites)")
+        if self.tree is not None:
+            # BRANCHED (25 Sep 2026, theory section 9): the graft node
+            # becomes the ROOT of the architecture tree -- the per-site
+            # GN(s) is then read off the root's up message and the weighted
+            # seed enters as the root's down message. A single pinned node
+            # anywhere in the tree is re-rooted here; the count/terminal
+            # checks below then see it at position 0.
+            pin_nodes = [i for i, s in enumerate(self.seq)
+                         if s.freedom == "pinned"]
+            if len(pin_nodes) == 1 and pin_nodes[0] != 0:
+                self._reroot_tree(pin_nodes[0])
+        pinned_pos = [i for i, s in enumerate(self.seq)
+                      if s.freedom == "pinned"]
+        Nseq = len(self.seq)
+        if len(pinned_pos) != 1:
+            raise NotImplementedError(
+                f"mol {name}: grafting : quenched needs exactly ONE pinned "
+                f"segment in the chain (found {len(pinned_pos)}); the "
+                "per-site normalisation is derived for a single graft "
+                "point")
+        pos = pinned_pos[0]
+        if pos not in (0, Nseq - 1):
+            raise NotImplementedError(
+                f"mol {name}: grafting : quenched needs the pinned segment "
+                f"TERMINAL (first or last; it sits at position {pos + 1} "
+                f"of {Nseq})")
+        if self._bond_w is not None:
+            raise NotImplementedError(
+                f"mol {name}: grafting : quenched with mixed segment sizes "
+                "is not supported yet (the per-bond stencil bank indexes "
+                "the declared bond order; the reversed quenched sweep is "
+                "not wired for it)")
+        pin = self.seq[pos]
+        self._graft_rev = (pos == Nseq - 1) and Nseq > 1
+        # a graft site must be a FREE site: a pinned range drawn around a
+        # frozen particle (the shell of a voxel rod/sphere, 18 Sep 2026)
+        # overlaps the frozen core, whose sites carry zero weight -- they
+        # are dropped from the default site set (the annealed path drops
+        # them through gmask already), and an explicit graft_sites box
+        # that names one raises
+        frozen = np.zeros(lat.M)
+        for s in self._segments.values():
+            if s.freedom == "frozen":
+                frozen = np.maximum(frozen, np.asarray(s.range_mask,
+                                                       dtype=float).ravel())
+        pinned_free = (np.asarray(pin.range_mask, dtype=float).ravel() > 0) \
+            & ~(frozen > 0)
+        if sites_txt is None:
+            mask = pinned_free.astype(float)
+        else:
+            mask = _parse_graft_sites(lat, sites_txt, name)
+            outside = (mask > 0) & ~pinned_free
+            if np.any(outside):
+                bad = int(np.where(outside)[0][0])
+                raise ValueError(
+                    f"mol {name}: graft_sites includes site(s) outside mon "
+                    f"{pin.name}'s pinned_range or inside a frozen segment "
+                    f"(first offending flat site index {bad}); a graft "
+                    "point needs nonzero pinned weight -- widen the "
+                    "pinned_range or move the site")
+        idx = np.where(mask > 0)[0]
+        if idx.size == 0:
+            raise ValueError(
+                f"mol {name}: quenched grafting has no graft sites (mon "
+                f"{pin.name}'s range is empty here -- wall keywords like "
+                "'lowerbound' have no interior sites)")
+        self.graft_mask = mask > 0
+        self._graft_idx = idx
+        # effective (possibly reversed) type runs for the density step
+        blocks_eff = (list(reversed(self.blocks)) if self._graft_rev
+                      else self.blocks)
+        self._q_runs = []
+        p0 = 0
+        for mon, cnt in blocks_eff:
+            self._q_runs.append((mon, slice(p0, p0 + cnt)))
+            p0 += cnt
+        self._Gf_q = None
+        self._Gb_q = None
 
     def _mixed_bond_stencils(self, lat):
         """Per-bond propagation stencils of a MIXED-SIZE linear chain.
@@ -1785,7 +1985,7 @@ class Molecule:
                 cov[(j, k)] = pair / self.N - frac[j] * frac[k]
         return frac, cov
 
-    def _propagate_chain(self, Gseq, out, forward):
+    def _propagate_chain(self, Gseq, out, forward, seed=None, seed_log=0.0):
         """One propagation sweep (forward or backward) with LAZY log-domain
         renormalisation: the row maximum is checked every step (this is also
         the propagator-death check), but the row is only rescaled -- and its
@@ -1793,7 +1993,13 @@ class Molecule:
         keeps the invariant-4 guarantee (nothing can overflow: stored rows
         stay within the budget by construction) at a fraction of the
         every-step divide+log cost. Returns L, the per-row applied log
-        prefactor: true row s = exp(L[s]) * stored row s."""
+        prefactor: true row s = exp(L[s]) * stored row s.
+
+        `seed`/`seed_log` (quenched grafting, theory note section 4; the
+        note is part of the development tree) override the default
+        end-segment seed Gseq[first] with an arbitrary stored row whose true value is exp(seed_log)*seed; the
+        defaults (None, 0.0) keep the classic path bit-for-bit (0.0 + x is
+        exact)."""
         lat, N = self.lat, self.N
         L = np.zeros(N)
         order = range(1, N) if forward else range(N - 2, -1, -1)
@@ -1801,11 +2007,11 @@ class Molecule:
         # the seed row gets the same budget check as every other row, so the
         # [1/BIG, BIG] bound below holds for ALL stored rows by construction
         # (bit-identical whenever max(G1) <= BIG, i.e. any remotely sane state)
-        g = Gseq[first]
+        g = Gseq[first] if seed is None else seed
         m = g.max()
-        ln_applied = 0.0
+        ln_applied = seed_log
         if m > 0 and np.isfinite(m) and (m > BIG or m < 1.0 / BIG):
-            ln_applied = np.log(m)
+            ln_applied += np.log(m)
             g = g / m
         out[first] = g
         L[first] = ln_applied
@@ -1846,6 +2052,8 @@ class Molecule:
             return self._compute_phi_poly(G1)
         if self.tree is not None:
             return self._compute_phi_tree(G1)
+        if self.quenched:
+            return self._compute_phi_quenched(G1)
         lat, N = self.lat, self.N
         Gseq = [G1[s.name] for s in self.seq]
         if self._Gf is None or self._Gf.shape != (N, lat.M):
@@ -1909,6 +2117,81 @@ class Molecule:
         self.phi_per_seg = per_seg
         return self.phi
 
+    def _compute_phi_quenched(self, G1):
+        """Quenched-grafting density (the quenched-grafting theory note,
+        sections 3-5): ONE real backward sweep (free-end seed) gives the
+        per-site single-chain partition functions GN(s) = L(s)*Gb(s,1) at
+        every graft site simultaneously (the duality identity read at the
+        pinned end); ONE forward sweep from the weighted seed
+        sum_s (theta_s/Q)/GN(s) * delta_{z,s} * G1 then yields
+        phi = sum_t Gf*Gb/G1 with NO global normalisation --
+        theta_s = theta * L(s)/sum L is fixed per site (uniform areal
+        grafting), so graft points cannot migrate by construction. The
+        weighted seed BREAKS the palindrome symmetry, so the backward
+        sweep is always real (no Gb = Gf[::-1] shortcut). A pinned LAST
+        segment runs on the reversed sequence (a linear chain's density
+        is invariant under relabelling s -> N+1-s). Site weights live in
+        log domain end to end (Invariant 4)."""
+        lat, N = self.lat, self.N
+        seq = self.seq[::-1] if self._graft_rev else self.seq
+        Gseq = [G1[s.name] for s in seq]
+        idx = self._graft_idx
+        if self.theta <= 0:
+            self.phi_per_seg = {mon: np.zeros(lat.M)
+                                for mon, _ in self._type_runs}
+            self.phi = np.zeros(lat.M)
+            self.GN, self.lnGN = 1.0, 0.0
+            return self.phi
+        if self._Gf_q is None or self._Gf_q.shape != (N, lat.M):
+            self._Gf_q = np.empty((N, lat.M))
+            self._Gb_q = np.empty((N, lat.M))
+        Gb = self._Gb_q
+        Lb = self._propagate_chain(Gseq, Gb, forward=False)
+        # per-site partition functions GN(s) = L(s)*Gb(s,1) (theory eq 3.3);
+        # Gb(.,1) already contains the pinned segment's G1, so a graft site
+        # killed by the field or a mask shows up as GN(s) = 0 -- a fixed
+        # amount at a dead site has no finite free energy: die like a
+        # propagator (the solver cascade handles FloatingPointError)
+        g0 = Gb[0][idx]
+        alive = (g0 > 0) & np.isfinite(g0)
+        if not np.all(alive):
+            bad = int(idx[np.where(~alive)[0][0]])
+            raise FloatingPointError(
+                f"mol {self.name}: quenched graft site (flat index {bad}) "
+                "has zero single-chain partition function")
+        lnGN_s = np.log(lat.L[idx] * g0) + Lb[0]
+        w_s = lat.L[idx] / lat.L[idx].sum()   # theta_s = theta*w_s (eq 4.1)
+        # seed weights c_s = (theta_s/Q)/GN(s), log domain, common reference
+        ln_c = np.log(self.theta * w_s / self.Q) - lnGN_s
+        ref = float(ln_c.max())
+        seed = np.zeros(lat.M)
+        seed[idx] = np.exp(ln_c - ref)
+        seed = seed * Gseq[0]
+        Gf = self._Gf_q
+        Lf = self._propagate_chain(Gseq, Gf, forward=True,
+                                   seed=seed, seed_log=ref)
+        # effective per-chain partition function (theory eq 5.2): feeds the
+        # UNCHANGED free_energy()/chemical_potential() expressions (the
+        # whole quenched ideal-term correction is ln GN -> ln GN_eff, and
+        # the Legendre identity closes); reduces to the annealed GN for a
+        # single graft site (w = 1)
+        self.lnGN = float(np.dot(w_s, lnGN_s - np.log(w_s)))
+        self.GN = np.exp(min(self.lnGN, 700.0))
+        # density: NO global C (the seed carries the normalisation); the
+        # same composition law (and overflow handling) as the annealed chain
+        per_seg = _composition_law(
+            self._q_runs, Lf + Lb, Gf, Gb, N,
+            _u_clip_of(G1, [mon for mon, _ in self._q_runs]))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            q_of = {s.name: s.size for s in self.seq}
+            for mon in per_seg:
+                g1 = G1[mon]
+                per_seg[mon] = q_of[mon] * np.where(
+                    g1 > 0, per_seg[mon] / g1, 0.0)
+        self.phi = sum(per_seg.values())
+        self.phi_per_seg = per_seg
+        return self.phi
+
     def _compute_phi_tree(self, G1):
         """Branched molecules: message passing on the architecture tree.
         Two sweeps over the pre-order node list: up (children before
@@ -1924,10 +2207,18 @@ class Molecule:
         lat, N = self.lat, self.N
         nodes, kids = self._tree_nodes, self._tree_kids
         n = len(nodes)
-        lv = 0.0 if lat.lowerbound == "surface" else None
+        if getattr(lat, "gradients", 1) > 1:
+            # LatticeND (8 Sep 2026): the tree sweeps are pure stencil
+            # algebra, and LatticeND.set_bounds already zeroes every
+            # surface face (what propagate does) -- same message passing,
+            # N-D finite-volume average
+            def avg(x):
+                return lat.site_average(lat.set_bounds(x))
+        else:
+            lv = 0.0 if lat.lowerbound == "surface" else None
 
-        def avg(x):
-            return lat.site_average(lat.set_bounds(x, lower_value=lv))
+            def avg(x):
+                return lat.site_average(lat.set_bounds(x, lower_value=lv))
 
         def renorm(x, lg):
             m = x.max()
@@ -1957,12 +2248,50 @@ class Molecule:
         ws = lat.weighted_sum(up[0])            # GN = ws * exp(up_log[0])
         self.lnGN = np.log(ws) + up_log[0] if ws > 0 else -np.inf
         self.GN = np.exp(min(self.lnGN, 700.0))
-        if self.freedom in ("free", "solvent", "neutralizer"):
+        quenched = getattr(self, "quenched", False)
+        root_msg, root_log = None, 0.0
+        if quenched:
+            # QUENCHED grafting on a tree (the quenched-grafting theory note,
+            # section 9): the root IS the graft segment (_setup_quenched
+            # re-rooted the tree if needed), so GN(s) = L(s)*up[root](s) is
+            # the per-site single-chain partition function (eq 9.1), and
+            # the root's DOWN message carries the log-domain site weights
+            # (theta_s/N)/GN(s) (eq 9.2) with NO global normalisation --
+            # every message below the root is linear in it, exactly as the
+            # linear chain's weighted forward seed. Q == N (sized branched
+            # segments are gated).
+            if self.theta <= 0:
+                self.phi_per_seg = {mon: np.zeros(lat.M)
+                                    for mon, _ in self.blocks}
+                self.phi = np.zeros(lat.M)
+                self.GN, self.lnGN = 1.0, 0.0
+                return self.phi
+            idx = self._graft_idx
+            g0 = up[0][idx]
+            alive = (g0 > 0) & np.isfinite(g0)
+            if not np.all(alive):
+                bad = int(idx[np.where(~alive)[0][0]])
+                raise FloatingPointError(
+                    f"mol {self.name}: quenched graft site (flat index "
+                    f"{bad}) has zero single-chain partition function")
+            lnGN_s = np.log(lat.L[idx] * g0) + up_log[0]
+            w_s = lat.L[idx] / lat.L[idx].sum()      # theta_s = theta*w_s
+            ln_c = np.log(self.theta * w_s / N) - lnGN_s
+            root_log = float(ln_c.max())
+            root_msg = np.zeros(lat.M)
+            root_msg[idx] = np.exp(ln_c - root_log)
+            # effective per-chain partition function (eq 5.2), feeding the
+            # unchanged free_energy()/chemical_potential() expressions
+            self.lnGN = float(np.dot(w_s, lnGN_s - np.log(w_s)))
+            self.GN = np.exp(min(self.lnGN, 700.0))
+            lnC = 0.0
+        elif self.freedom in ("free", "solvent", "neutralizer"):
             lnC = np.log(self.phibulk / N) if self.phibulk > 0 else -np.inf
         elif self.freedom == "restricted":
             if not np.isfinite(self.lnGN):
                 raise FloatingPointError(f"mol {self.name}: GN <= 0")
-            lnC = np.log(self.theta / N) - self.lnGN
+            lnC = (np.log(self.theta / N) - self.lnGN if self.theta > 0
+                   else -np.inf)
         else:
             raise NotImplementedError(
                 f"mol {self.name}: freedom '{self.freedom}' not supported")
@@ -1983,8 +2312,9 @@ class Molecule:
         # 1e-16 level). Trees without repeats take the exact original path.
         cap, slack = _composition_caps(N, 0.0)
         adn = [None] * n                        # <down[i]>; ones at the root
-        adn[0] = np.ones(lat.M)
+        adn[0] = np.ones(lat.M) if root_msg is None else root_msg   # (9.2)
         down_log = np.zeros(n)
+        down_log[0] = root_log
         per_seg = {mon: 0.0 for mon, _ in self.blocks}
         size, ccount = self._subtree_size, self._up_class_count
         skip = np.zeros(n, dtype=bool)
