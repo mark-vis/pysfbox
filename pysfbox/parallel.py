@@ -113,11 +113,34 @@ def resolve_workers(spec, env=None):
     return workers, f"{workers} workers (source: {source})"
 
 
+# macOS Accelerate gets TWO threads per worker, not one. Accelerate splits
+# a multithreaded matrix-vector/matrix product (numpy matmul) into exactly
+# two chunks once N*M exceeds ~1.9e6, and the chunked sum rounds
+# differently from the single-threaded one: 0.1-3 % of the output entries
+# differ by 1-22 ulp. Every thread count >= 2 gives the same bits as the
+# default (measured on 80 shapes), so VECLIB_MAXIMUM_THREADS=2 keeps a -j
+# worker BYTE-IDENTICAL to the serial run (with 1, a 3-D 49k-site input
+# under -j differed at 1e-9..6e-8 relative, and a stiff N = 10000
+# adsorption input took another solver path). Undocumented library
+# behaviour, so it is guarded: tests/parallel_guards.py compares a W @ P
+# above the threshold in a worker-env subprocess with the parent's, bit for
+# bit. The cost of the second thread was at noise level (-j8, -j13 on 14
+# cores). OpenBLAS/MKL split by thread count, so there one thread per
+# worker stays the right choice and -j agrees with serial to the
+# convergence floor.
+_VECLIB_WORKER_THREADS = "2"
+
+
 def worker_env(env=None):
     """{variable: value} that `make_pool` adds for its workers: '1' for
-    every thread variable the user has not set."""
+    every thread variable the user has not set -- except
+    VECLIB_MAXIMUM_THREADS on macOS, '2' (Accelerate's matmul then rounds
+    exactly as in the serial run; see _VECLIB_WORKER_THREADS)."""
     env = os.environ if env is None else env
-    return {k: "1" for k in THREAD_VARS if k not in env}
+    out = {k: "1" for k in THREAD_VARS if k not in env}
+    if sys.platform == "darwin" and "VECLIB_MAXIMUM_THREADS" in out:
+        out["VECLIB_MAXIMUM_THREADS"] = _VECLIB_WORKER_THREADS
+    return out
 
 
 @contextmanager
