@@ -28,7 +28,9 @@ cluster-aware parallelism). Fast; also run by tests/run_tests.py as the
    two frozen cubes, 32 x 24 x 24 sites, above Accelerate's two-chunk
    matmul threshold, so it carries 2b end to end; ~9 s serial) writes
    .kal/.pro byte-identical to running each file on its own (with
-   VECLIB_MAXIMUM_THREADS 1 in the workers its .kal/.pro differ); `-j0`/`-jx` exit 2 with a one-line message.
+   VECLIB_MAXIMUM_THREADS 1 in the workers its .kal/.pro differ; the 3-D
+   box on macOS only: OpenBLAS/MKL -j agrees with serial to the
+   convergence floor, not bit for bit); `-j0`/`-jx` exit 2 with a one-line message.
 5. The CLI's -h / --help return 0, no arguments returns 1 (9 Dec 2026).
 """
 import filecmp
@@ -273,8 +275,13 @@ def worker_death():
 
 def byte_identical():
     print("-j2 == one file at a time", flush=True)
-    names = ("brush_in_good_solvent.in", "adsorption_small.in",
-             "bridging_cubes.in")
+    # the 3-D box only on macOS: its byte identity rests on
+    # VECLIB_MAXIMUM_THREADS=2 (Accelerate's two-chunk matmul); OpenBLAS/MKL
+    # split by thread count, so there -j and serial agree to the
+    # convergence floor only, not bit for bit
+    names = ("brush_in_good_solvent.in", "adsorption_small.in")
+    if sys.platform == "darwin":
+        names += ("bridging_cubes.in",)
     tmp = tempfile.mkdtemp(prefix="parallel_guards_")
     try:
         dirs = {}
@@ -283,8 +290,9 @@ def byte_identical():
             os.makedirs(d)
             for n in names[:2]:
                 shutil.copy(os.path.join(HERE, n), d)
-            with open(os.path.join(d, names[2]), "w") as f:
-                f.write(BRIDGING)
+            if len(names) > 2:
+                with open(os.path.join(d, names[2]), "w") as f:
+                    f.write(BRIDGING)
         env = dict(os.environ, PYTHONPATH=ROOT, PYSFBOX_NO_PROGRESS="1")
         cmd = [sys.executable, "-m", "pysfbox"]
         for n in names:
@@ -308,7 +316,7 @@ def byte_identical():
               f"-j2 prints its worker note: {err.strip()!r}")
         outs = sorted(f for f in os.listdir(dirs["seq"])
                       if f.endswith((".kal", ".pro")))
-        check(len(outs) >= 3, f"outputs written: {outs}")
+        check(len(outs) >= len(names), f"outputs written: {outs}")
         for f in outs:
             par = os.path.join(dirs["par"], f)
             check(os.path.exists(par) and filecmp.cmp(
