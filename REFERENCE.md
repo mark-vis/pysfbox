@@ -116,6 +116,29 @@ The top-level keys:
 | `var` | parameter scans and `search`/super-iteration | Varying parameters |
 | `alias` | `#N#` text substitution | (below) |
 
+**Typo guard** — lines that nothing will consume are reported once per file,
+before the first calculation, as `warning: input: …` lines, each with a
+did-you-mean suggestion: an unknown top-level key (`newtno : …`), an
+unrecognized parameter under a known key (`newton : n : tolerence : …`), and
+— the classic silent failure — a `chi_X` naming a monomer or state that is
+never declared (which would otherwise run as chi = 0; Namics rejects it
+outright). Naming a MOLECULE in a chi (`chi_water` for a `mol : water`) gets
+its own message: chi couples monomers/states, use the segment name(s) from
+the composition. `text`/`compress` under any output block other than
+`output : sfbz` are reported as ignored there. These are **warnings, not
+errors** — inputs written for the classic SFBox dialect keep running, now
+with a notification instead of silence. A few Namics-only parameters that
+PySFBox deliberately accepts and ignores stay silent: `mol : save_memory`,
+the `newton` verbosity/step and hessian-tuning knobs
+(`e_info`/`i_info`/`s_info`/`t_info`/`deltamin`,
+`n_iterations_for_hessian`/`min_accuracy_for_hessian`/`max_fr_reverse_direction`),
+`var : type`/`output_name`, the `append` and `DOS` parameters of an
+output block, and
+`sys : overflow_protection` (log-domain propagation makes overflow
+protection always-on here). Property names under `kal`/`pro`/`dist` stay an
+open set — an unknown property still prints `NiN` plus a warning at output
+time, exactly like Namics.
+
 **Comments** — `//` starts a comment: everything from `//` to the end of the
 line is ignored, whether the line is all comment or the `//` appears mid-line.
 Blank lines are ignored.

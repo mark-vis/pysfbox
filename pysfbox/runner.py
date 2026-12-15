@@ -6,7 +6,8 @@ import re
 import numpy as np
 
 from .inputreader import (_copy, _suggest, get_blocks, last, parse_bool,
-                          read_input, set_value, substitute_aliases)
+                          read_input, set_value, substitute_aliases,
+                          validate_settings)
 from .output import (collect_kal, collect_pro, dist_path, kal_path, pro_path,
                      open_kal, write_dist, write_kal_row, write_pro)
 from .model import AmountDomainError
@@ -1420,6 +1421,14 @@ def _run_file(path, verbose, opened):
     base = os.path.splitext(path)[0]
     system = None
     n_starts = len(calculations)
+
+    # typo guard: settings accumulate, so the LAST calculation is the union
+    # of every start block -- one validation pass covers the whole file.
+    # Advisory only (never raises): SFBox-dialect inputs keep running, but a
+    # misspelled parameter is no longer silent.
+    if verbose:
+        for w in validate_settings(calculations[-1]):
+            print(f"  warning: input: {w}")
 
     # Warm-start continuously through the whole file -- across var steps AND
     # across `start` blocks -- exactly like Namics (multiple starts run
