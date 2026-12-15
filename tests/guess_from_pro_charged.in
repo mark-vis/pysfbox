@@ -1,0 +1,54 @@
+// Regression for `sys : initial_guess : file` on a CHARGED system
+// (PySFBox extension): warm-starts from an EXTERNAL, previously-converged
+// phi(z) profile (guess_from_pro_charged.seed.pro, generated from this
+// exact physics) -- exercises system._presolve_psi (the linear Poisson
+// pre-solve from the phi-derived charge density, no propagators) in
+// addition to _chi_u_int. Same physics as charged_sphere.in (so the seed
+// matches exactly); the regression checks convergence to the SAME fixed
+// point as the plain cold start (charged_sphere's own reference).
+//
+// SPEED HISTORY: the first cut (30 Jul 2026, u_int + truncated-Jacobi psi
+// only) was a modest win here (cold 113 its vs seeded 94). Since the
+// 4-5 Aug 2026 completion (alpha from the solvent column; psi solved
+// DIRECTLY from the residual's own affine update, far-field gauge-pinned)
+// this case resumes in 0 ITERATIONS -- and the psi pre-solve's exactness
+// is guarded by tests/guess_file_guards.py.
+lat : S : geometry : spherical
+lat : S : n_layers : 50
+lat : S : gradients : 1
+lat : S : lattice_type : simple_cubic
+lat : S : bondlength : 3e-10
+
+mon : X : freedom : pinned
+mon : X : pinned_range : 1;1
+mon : X : valence : 1
+mon : W : freedom : free
+mon : Na : freedom : free
+mon : Na : valence : 1
+mon : Cl : freedom : free
+mon : Cl : valence : -1
+
+mol : water : composition : (W)1
+mol : water : freedom : solvent
+
+mol : col : composition : (X)1
+mol : col : freedom : restricted
+mol : col : theta : 3
+
+mol : Na : composition : (Na)1
+mol : Na : freedom : neutralizer
+
+mol : Cl : composition : (Cl)1
+mol : Cl : freedom : free
+mol : Cl : phibulk : 0.02
+
+sys : S : initial_guess : file
+sys : S : guess_inputfile : guess_from_pro_charged.seed.pro
+
+output : pro : append : false
+pro : mon : Na : phi
+pro : mon : Cl : phi
+
+newton : isaac : tolerance : 1e-9
+
+start

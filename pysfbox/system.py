@@ -11,6 +11,7 @@ masked to free lattice sites. The incompressibility field alpha is the mean
 over components, eliminated analytically inside the residual.
 """
 
+import os
 import re
 from collections import OrderedDict
 
@@ -23,6 +24,7 @@ from .inputreader import get_blocks, last, substitute_aliases
 from .lattice import Lattice1D, curved_face_radii
 from .latticend import LatticeND
 from .model import Molecule, Segment, U_CLIP
+from .output import read_pro
 from .reactions import Reaction, State, solve_bulk_alphas
 from .sfnewton import SFNewton
 
@@ -350,9 +352,16 @@ def _alias_block(params, settings):
     return out
 
 class System:
-    def __init__(self, settings):
+    def __init__(self, settings, base_dir=None):
         self.settings = settings
         self.warnings = []
+        # directory the input file lives in, so file-path keywords (e.g.
+        # 'guess_inputfile') resolve relative to the .in file rather than
+        # the process's CWD -- matching how output paths are already
+        # anchored to the input file, not wherever pysfbox happens to run
+        # from. None when a System is built directly from settings (tests,
+        # scripts): such paths then resolve against the CWD.
+        self.base_dir = base_dir
 
         # Namics calculation types beyond equilibrium SCF: refuse loudly.
         # Silently ignoring a `mesodyn` block would run the input as a plain
@@ -1502,6 +1511,39 @@ class System:
             return out
         return m_inv
 
+    def _chi_u_int(self, phitot, pbulk=None):
+        """u_int_i(z) for every it_species i: the local chi/mean-field
+        coupling (Namics H_PutAlpha's chi term) -- a pure function of every
+        partner species' CURRENT .phi, no propagators involved. chi couples
+        to the side-averaged *volume fraction* phi_side/phitot, not the raw
+        side density (the two agree at incompressibility (phitot=1) but
+        differ on the way there -- getting this right is what lets the
+        pseudohessian follow Namics on stiff, transiently-compressible
+        states). Interaction partners: stateless mons at mon level,
+        multistate mons through their states (state-resolved phi_side and
+        phibulk; cf. Namics system.cpp:2144-2181 + SetPhiSide). Shared by
+        residual() and the file-based initial guess (sys : initial_guess :
+        file), which supplies phi from an external profile instead of the
+        propagator-computed one. `pbulk` ({partner name: reference bulk})
+        overrides the self.phibulk_seg reference -- the file seed passes
+        the far-field composition of a floating restricted system, so the
+        chi part and _guess_alpha share ONE reference bulk."""
+        lat = self.lat
+        phitot_safe = np.where(phitot > 0, phitot, 1.0)
+        sides = {p.name: self.side_phi(p.seg, p.phi) / phitot_safe
+                 for p in self.partners}
+        if pbulk is None:
+            pbulk = {p.name: (self.phibulk_seg.get(p.seg.name, 0.0)
+                              * p.alphabulk)
+                     for p in self.partners}
+        U = np.zeros((len(self.it_species), lat.M))
+        for i, si in enumerate(self.it_species):
+            for p in self.partners:
+                chi = _species_chi(si, p)
+                if chi:
+                    U[i] += chi * (sides[p.name] - pbulk[p.name])
+        return U
+
     def residual(self, x):
         lat = self.lat
         u = self.unpack(x) / self._it_q[:, None]     # per-site field w
@@ -1536,29 +1578,9 @@ class System:
             self.compute_phis(u)
         phitot = sum((s.phi for s in self.segments.values()),
                      np.zeros(lat.M))
-        # chi couples to the side-averaged *volume fraction* phi_side/phitot,
-        # not the raw side density (cf. Namics H_PutAlpha: g -= chi*(phi_side/
-        # phitot - phibulk)). The two agree at incompressibility (phitot=1) but
-        # differ on the way there -- getting this right is what lets the
-        # pseudohessian follow Namics on stiff, transiently-compressible states.
-        phitot_safe = np.where(phitot > 0, phitot, 1.0)
-        # interaction partners: stateless mons at mon level, multistate mons
-        # through their states (state-resolved phi_side and phibulk;
-        # cf. Namics system.cpp:2144-2181 + SetPhiSide)
-        sides = {p.name: self.side_phi(p.seg, p.phi) / phitot_safe
-                 for p in self.partners}
-        pbulk = {p.name: (self.phibulk_seg.get(p.seg.name, 0.0)
-                          * p.alphabulk)
-                 for p in self.partners}
-
-        g = np.empty_like(u)
-        for i, si in enumerate(self.it_species):
-            u_int = np.zeros(lat.M)
-            for p in self.partners:
-                chi = _species_chi(si, p)
-                if chi:
-                    u_int += chi * (sides[p.name] - pbulk[p.name])
-            g[i] = u[i] - u_int
+        # the local chi coupling u_int (cf. Namics H_PutAlpha), shared with
+        # the file-based initial guess
+        g = u - self._chi_u_int(phitot)
         self.alpha = g.mean(axis=0)
         g -= self.alpha
         with np.errstate(divide="ignore"):
@@ -2848,12 +2870,14 @@ class System:
         kind = _sys_last(self.settings, "initial_guess")
         if kind in (None, "previous_result", "none"):
             return None
-        if kind not in ("polymer_adsorption", "membrane", "micelle"):
+        if kind not in ("polymer_adsorption", "membrane", "micelle", "file"):
             raise NotImplementedError(
                 f"sys : initial_guess : {kind} is not supported in PySFBox "
-                "(supported: polymer_adsorption, membrane, micelle, "
-                "previous_result, none); guess files and membrane_torus "
-                "need the C++ Namics")
+                "(supported: polymer_adsorption, membrane, micelle, file, "
+                "previous_result, none); membrane_torus needs the C++ "
+                "Namics")
+        if kind == "file":
+            return self._file_guess()
         if self.lat.gradients > 1:
             # the analytic adsorption/membrane guesses are 1-gradient; N-D
             # calculations cold-start (the runner still warm-starts scans).
@@ -2902,6 +2926,395 @@ class System:
         # 21 Jul 2026 in lockstep with the dev tree)
         x0 = (U * self._it_q[:, None]).ravel()      # x = v * w
         return np.concatenate([x0, np.zeros(self.n_var() - x0.size)])
+
+    # ---- file-based initial guess (sys : initial_guess : file) --------------
+    # Reconstructs a seed from an external phi(z) profile instead of copying
+    # raw potentials: since the SCF theory is self-consistent, u_int follows
+    # from phi via _chi_u_int (pure local chi algebra, no propagators),
+    # alpha from one monomeric reference column in closed form
+    # (_guess_alpha) and psi from phi via a one-time linear Poisson
+    # pre-solve (the charge density q(z) is itself a local function of phi;
+    # _psi_residual is affine in psi once q/eps are fixed). All of it uses
+    # the TARGET system's own chi/valence/bulk parameters -- only the phi
+    # SHAPE is borrowed from the source, so a source run with different
+    # chi/reservoir parameters cannot leave a stale potential behind
+    # (unlike copying u directly would).
+    def _file_guess(self):
+        """`sys : initial_guess : file` + `guess_inputfile : <path>`: read
+        the .pro, check that it is THIS grid, and reconstruct the full
+        iteration state from its phi columns (and its sys beta column under
+        a delta constraint). LIMITATION: same grid only -- n_layers /
+        FJC_choices / offset_first_layer must match exactly (all three
+        round-trip through the physical coordinate column, which includes
+        the offset); GEOMETRY is NOT checked (a flat and a spherical
+        profile at the same layer count are indistinguishable in the
+        file)."""
+        lat = self.lat
+        path = None
+        for _, params in get_blocks(self.settings, "sys"):
+            path = last(params, "guess_inputfile", path)
+        if path is None:
+            raise ValueError(
+                "sys : initial_guess : file needs 'guess_inputfile : "
+                "<path>'")
+        if not os.path.isabs(path) and self.base_dir:
+            path = os.path.join(self.base_dir, path)
+        coord, cols = read_pro(path)
+        if lat.gradients > 1:
+            # the file's coordinate columns must be this lattice's interior
+            # cell centres in C order (what the N-D writer writes); same
+            # dims/geometry required
+            want = np.stack([np.broadcast_to(lat._axis_geom(a)[2],
+                                             lat.pdims)[lat.iv].ravel()
+                             for a in range(lat.gradients)], axis=1)
+            if (coord.ndim != 2 or coord.shape != want.shape
+                    or not np.allclose(coord, want)):
+                raise ValueError(
+                    f"guess_inputfile '{path}': grid does not match "
+                    f"this {lat.gradients}-gradient calculation "
+                    f"({coord.shape[0]} rows x "
+                    f"{coord.shape[1] if coord.ndim == 2 else 1} "
+                    f"coordinates vs {want.shape[0]} interior cells x "
+                    f"{want.shape[1]}; same n_layers_* and geometry "
+                    "required)")
+        elif (coord.ndim != 1 or coord.size != lat.MX
+                or not np.allclose(coord, lat.z_phys + lat.offset)):
+            extra = ""
+            if coord.ndim == 1 and coord.size == lat.MX + 2 * lat.fjc:
+                # exactly the ghost rows on each side: the source was
+                # written with `output : pro : write_bounds : true`, which
+                # is a FORMAT difference, not a grid difference
+                extra = (" -- the row count matches this grid plus its "
+                         "ghost layers, so the source was almost certainly "
+                         "written with 'output : pro : write_bounds : "
+                         "true'; rewrite it with write_bounds false (the "
+                         "guess wants interior sites only)")
+            elif (coord.ndim == 1 and coord.size == lat.MX
+                    and np.allclose(np.diff(coord), np.diff(lat.z_phys))):
+                # same spacing/row count but shifted: an offset_first_layer
+                # mismatch
+                extra = (" -- the coordinate spacing matches but the "
+                         "origin is shifted by "
+                         f"{coord[0] - lat.z_phys[0] - lat.offset:g}: the "
+                         "source's offset_first_layer differs from this "
+                         "calculation's; re-run the source with a matching "
+                         "offset")
+            raise ValueError(
+                f"guess_inputfile '{path}': grid does not match this "
+                f"calculation ({coord.shape[0]} profile rows vs {lat.MX} "
+                "interior sites; the same refined grid -- n_layers * fjc "
+                "rows, same FJC_choices/offset_first_layer required for "
+                "now; geometry is not checked here -- make sure it matches "
+                f"too){extra}")
+        phi_by_name = {}
+        beta_col = None
+        for label, arr in cols.items():
+            parts = label.split(":", 2)
+            if len(parts) != 3:
+                continue
+            k, name, prop = parts
+            if k == "sys" and prop == "beta":
+                beta_col = arr          # converged delta-constraint field
+                continue
+            if k != "mon":
+                continue
+            if prop == "phi":
+                phi_by_name[name] = arr
+            elif prop.startswith("phi-"):
+                phi_by_name[prop[4:]] = arr
+        return self._seed_from_phi(phi_by_name, beta_col=beta_col,
+                                   source=path)
+
+    def _seed_from_phi(self, phi_by_name, beta_col=None, source=None):
+        """The full iteration state x0 reconstructed from per-species phi
+        profiles {name: interior array}: u by chi inversion against ONE
+        reference bulk, alpha from a monomeric column, psi by the linear
+        Poisson pre-solve, beta from the file's column. Returns None (a
+        real cold start) when no column matches."""
+        lat = self.lat
+        matched = self._apply_phi_seed(phi_by_name)
+        if not matched:
+            # Actually cold-start (return None), rather than build a seed
+            # from all-zero densities: with every it_seg phi at 0 the
+            # reconstruction is NOT the u = 0 cold field it looks like --
+            # FROZEN walls keep their mask-derived phi, so _chi_u_int still
+            # emits the wall's chi coupling (max|x0| = 5 on the chi_Si = -6
+            # wall of guess_from_pro.in) and, on a charged system,
+            # _presolve_psi would solve Poisson on the wall charge alone.
+            # That is a fabricated field, not a warm start.
+            print(f"  warning: no matching mon-level phi columns found "
+                  f"in {source}; need 'mon : * : phi' (+ 'mon : <name> : "
+                  "phi-<state>' per state); cold-starting instead")
+            return None
+        missing = [sp.name for sp in self.it_species
+                   if sp.name not in matched]
+        phitot = sum((s.phi for s in self.segments.values()),
+                     np.zeros(lat.M))
+        # ONE reference bulk for the chi part and alpha. With a FLOATING
+        # restricted molecule (implied bulk unknown before a propagation),
+        # self.phibulk_seg is stale here (0 for the restricted molecule's
+        # segments, the solvent's fill-up ~1), while _guess_alpha takes the
+        # bulk from the file's far-field site. The mismatch put a
+        # species-dependent constant c_i = sum_p chi_ip (phi_p^far -
+        # phi_p^stale) on every row, amplified N-fold by long chains
+        # (two-phase box, chi_AW = chi_BW = 0.5, N 1000/2000: seed max|g|
+        # 1.6 -> 8e-8 with the converged .pro of the same system).
+        # Reference every partner to the same far-field site instead (x = 0
+        # there on every row), except frozen walls and segments of
+        # pinned/grafted molecules, whose stale bulk (0 for the grafted
+        # part) is exact. Without a floating restricted molecule the
+        # declared bulks are exact: unchanged.
+        pbulk = None
+        if any(m.freedom == "restricted" and not m.has_pinned
+               for m in self.molecules.values()):
+            z_far = int(np.flatnonzero(
+                np.asarray(lat.interior, dtype=bool).ravel())[-1])
+            grafted = {s.name for m in self.molecules.values()
+                       if m.has_pinned for s in m.seq}
+            pbulk = {}
+            for p in self.partners:
+                pb = self.phibulk_seg.get(p.seg.name, 0.0) * p.alphabulk
+                if (p.seg.freedom != "frozen"
+                        and p.seg.name not in grafted
+                        and p.phi[z_far] > 0):
+                    pb = float(p.phi[z_far])
+                pbulk[p.name] = pb
+        U = self._chi_u_int(phitot, pbulk=pbulk)
+        psi = self._presolve_psi(phitot) if self.charged else None
+        beta_full = None
+        beta_note = None
+        if self.constraintfields:
+            if beta_col is not None:
+                # the delta constraint's Lagrange field beta(z): the source
+                # .pro carries it (pro : sys : <name> : beta); without it
+                # the beta block cold-starts at 0 against an active pin
+                beta_full = self._full_from_interior(beta_col)
+                beta_note = "beta (the file's sys:beta column)"
+            else:
+                beta_note = ("beta NOT seeded (no sys:beta column against "
+                             "an active delta constraint -- cold-starts "
+                             "at 0)")
+        elif beta_col is not None:
+            beta_note = ("the file's sys:beta column ignored (this system "
+                         "has no delta constraint)")
+        alpha, alpha_ref = self._guess_alpha(U, matched, psi=psi,
+                                             beta=beta_full)
+        if alpha is not None:
+            U = U + alpha
+        # report WHICH iteration fields the seed reconstructs, not only
+        # which phi columns matched
+        fields = [f"u ({len(matched)} species, chi inversion)"]
+        fields.append(f"alpha (closed form via {alpha_ref})"
+                      if alpha is not None else
+                      "alpha NOT reconstructed (no monomeric reference "
+                      "column; kept at 0)")
+        if self.charged:
+            fields.append("psi (direct linear Poisson pre-solve)"
+                          if lat.M <= 4096 else
+                          "psi (Jacobi best-effort pre-solve)")
+        if beta_note:
+            fields.append(beta_note)
+        note = f"  note: initial_guess : file matched phi for {matched}"
+        if missing:
+            note += f"; zero-seeded {missing}"
+        note += "; seeded fields: " + ", ".join(fields)
+        print(note)
+        blocks = [(U * self._it_q[:, None]).ravel()]   # x = v * w
+        if self.charged:
+            blocks.append(psi)
+        if beta_full is not None:
+            blocks.append(beta_full)
+        x0 = np.concatenate(blocks)
+        return np.concatenate([x0, np.zeros(self.n_var() - x0.size)])
+
+    def _apply_phi_seed(self, phi_by_name):
+        """Set every it_seg's (and its states') .phi from an external
+        profile dict {species_name: interior array} (interior sites only,
+        as read from a .pro -- the same convention every other stored .phi
+        follows: ghost entries are left at 0, since the RAW .phi is only
+        ever consumed either summed into phitot or through side_phi, which
+        overwrites the ghosts with the real boundary condition via
+        set_bounds). Species not present seed at zero (cold) -- frozen
+        segments already carry their own deterministic .phi from the range
+        mask and are untouched. Returns the list of species names actually
+        found in phi_by_name; when NOTHING matches it returns [] WITHOUT
+        touching a single stored profile, so the caller's cold-start
+        fallback really is cold (the System is left exactly as built)."""
+        lat = self.lat
+
+        def species_names(s):
+            return [st.name for st in s.states] if s.states else [s.name]
+
+        matched = [n for s in self.it_segs for n in species_names(s)
+                   if n in phi_by_name]
+        if not matched:
+            return matched
+        full = self._full_from_interior
+        for s in self.it_segs:
+            if s.states:
+                for st in s.states:
+                    st.phi = (full(phi_by_name[st.name])
+                              if st.name in phi_by_name
+                              else np.zeros(lat.M))
+                s.phi = sum((st.phi for st in s.states), np.zeros(lat.M))
+            else:
+                s.phi = (full(phi_by_name[s.name])
+                         if s.name in phi_by_name else np.zeros(lat.M))
+        return matched
+
+    def _full_from_interior(self, arr):
+        """Scatter an interior-cells array (a .pro column) into a padded
+        flat array of the lattice (ghosts at 0): 1-gradient via lat.iv,
+        N-D via the padded/interior shapes (C order, as the N-D writer)."""
+        lat = self.lat
+        f = np.zeros(lat.M)
+        if getattr(lat, "gradients", 1) > 1:
+            f.reshape(lat.pdims)[lat.iv] = np.asarray(arr).reshape(lat.dims)
+        else:
+            f[lat.iv] = arr
+        return f
+
+    def _guess_alpha(self, U, matched, psi=None, beta=None):
+        """Reconstruct the incompressibility field alpha(z) for the
+        file-based initial guess. At any converged state the residual gives
+        x_i = u_int_i + alpha for EVERY iteration species (alpha is the
+        species-mean residual() eliminates analytically), and for a
+        MONOMERIC molecule the propagator inverts in closed form:
+
+            phi_s = phibulk * alphabulk_s
+                    * exp(-(size*x_i + v_s*psi - size*eps*EE)) [* delta fac]
+
+        so one monomeric reference column yields alpha = x_ref - u_int_ref
+        pointwise -- no propagators, same spirit as _chi_u_int and
+        _presolve_psi. Without this the seed carries alpha := 0, the
+        dominant seed error on a sharp interface (long chains amplify the
+        missing pressure field into interface displacement). Preference:
+        the solvent first (present in every system, phi > 0 everywhere),
+        then any other single-segment molecule with nonzero bulk fraction;
+        within a multistate segment, neutral states first (no psi term).
+        A z-CONSTANT error (e.g. a stale phibulk) cancels in u - u_int
+        (the species-mean elimination) but NOT in the seed's densities:
+        free and solvent molecules scale with exp(-c) while a restricted
+        molecule (normalised by theta/GN) does not, so 1/phi_T - 1 carries
+        it. The stale case is exactly a FLOATING restricted molecule (its
+        implied bulk is unknown before a propagation, so the solvent's
+        fill-up bulk is stale too): there the reference bulk is taken from
+        the file's FAR-FIELD site -- the source run's own bulk, the site
+        _presolve_psi gauge-pins. With declared bulks only, the declared
+        value is exact and is kept. Returns (alpha, reference_note), or
+        (None, None) when no monomeric reference matched a column (the
+        seed then keeps alpha := 0)."""
+        lat = self.lat
+        interior = np.asarray(lat.interior, dtype=bool).ravel().copy()
+        floating = any(m.freedom == "restricted" and not m.has_pinned
+                       for m in self.molecules.values())
+        z_far = int(np.flatnonzero(interior)[-1])
+        if psi is not None and self.fixedPsi0:
+            # effective psi (psi0 at the electrode), as in residual()
+            psi = np.where(self.psiMask, self.psi0_profile, psi)
+        EE = (self._field_energy(lat.set_mirror_bounds(psi))
+              if psi is not None else None)
+        idx = {sp.name: i for i, sp in enumerate(self.it_species)}
+        mols = [self.solvent] + [m for m in self.molecules.values()
+                                 if m is not self.solvent]
+        for m in mols:
+            if m is None or m.N != 1 or not (m.phibulk > 0):
+                continue
+            s = m.seq[0]
+            # no gmask screen: at gmask = 0 sites (frozen walls, ranges)
+            # phi = 0, and the phi > 0 guard below excludes them -- the
+            # closed form is exact wherever the reference has density
+            specs = (sorted(s.states, key=lambda st: abs(st.valence))
+                     if s.states else [s])
+            for sp in specs:
+                if sp.name not in matched or sp.name not in idx:
+                    continue
+                phi = sp.phi
+                ok = interior & (phi > 0)
+                if not ok.any():
+                    continue
+                ab = getattr(sp, "alphabulk", 1.0)
+                phib = m.phibulk * ab
+                ref = sp.name
+                if floating and phi[z_far] > 0:
+                    phib = float(phi[z_far])
+                    ref = f"{sp.name}, bulk from the far-field site"
+                u_tot = np.zeros(lat.M)
+                u_tot[ok] = -np.log(phi[ok] / phib)
+                if beta is not None and self.constraintfields:
+                    # a delta molecule's G1 carries exp(sgn*size*beta)
+                    # (compute_phis); invert it at the mask sites
+                    molA, molB = self.delta_molecules
+                    sgn = (-1.0 if m is molA
+                           else 1.0 if m is molB else 0.0)
+                    if sgn:
+                        u_tot[ok] += sgn * s.size * beta[ok]
+                x_ref = u_tot
+                if psi is not None:
+                    v = float(getattr(sp, "valence", 0.0) or 0.0)
+                    if v:
+                        x_ref[ok] -= v * psi[ok]
+                    x_ref[ok] += s.size * s.epsilon * EE[ok]
+                x_ref = x_ref / s.size
+                return np.where(ok, x_ref - U[idx[sp.name]], 0.0), ref
+        return None, None
+
+    def _presolve_psi(self, phitot, sweeps=500, tol=1e-10):
+        """One-time linear pre-solve of psi(z) at a FIXED charge density
+        (from segments'/states' already-set .phi, via self._electrostatics
+        inside _psi_residual). Poisson at fixed q/eps is LINEAR, so
+        _psi_residual is affine in psi and the seed solves it DIRECTLY: one
+        residual evaluation per site builds the Jacobian columns exactly
+        (the operator is local), one np.linalg.solve finishes. (A Jacobi
+        form psi <- psi - g needs O(M^2) sweeps to move information across
+        the grid; a 500-sweep cap left a 1000-site grid's psi essentially
+        unsolved.) Rows with no psi coupling (ghosts) are excluded; the
+        residual never reads their x entries (mirror bounds), so the
+        subset solve is exact. Beyond the dense guard (M > 4096) a Jacobi
+        fallback keeps a budget that scales with M -- best-effort: the SCF
+        residual re-solves psi self-consistently regardless."""
+        lat = self.lat
+        M = lat.M
+
+        def g_of(p):
+            return self._psi_residual(p, lat.set_mirror_bounds(p), phitot)
+
+        g0 = g_of(np.zeros(M))
+        if M <= 4096:
+            A = np.empty((M, M))
+            e = np.zeros(M)
+            for j in range(M):
+                e[j] = 1.0
+                A[:, j] = g_of(e) - g0
+                e[j] = 0.0
+            live = np.nonzero(np.abs(A).sum(axis=1) > 0)[0]
+            psi = np.zeros(M)
+            if live.size:
+                Al = A[np.ix_(live, live)]
+                bl = -g0[live].copy()
+                # psi ghosts are ALWAYS mirror (zero flux), so without an
+                # electrode the operator is pure-Neumann and has a CONSTANT
+                # null space -- np.linalg.solve on the singular matrix
+                # returns the right shape polluted by an arbitrary (huge)
+                # offset, which the charged weights exp(-v*psi) turn into
+                # garbage. Gauge-fix by pinning the far-field site to 0,
+                # the SCF's own bulk-reference gauge. Electrode systems
+                # (fixedPsi0) have anchored unit-diagonal rows, no null
+                # space, and skip this.
+                if np.abs(Al @ np.ones(live.size)).max() < 1e-10:
+                    Al[-1, :] = 0.0
+                    Al[-1, -1] = 1.0
+                    bl[-1] = 0.0
+                psi[live] = np.linalg.solve(Al, bl)
+            return psi
+        psi = np.zeros(M)
+        for _ in range(max(sweeps, 50 * M)):
+            g = g_of(psi)
+            psi_new = psi - g
+            if np.abs(psi_new - psi).max() < tol:
+                return psi_new
+            psi = psi_new
+        return psi
 
     # ---- solver --------------------------------------------------------------
     # the dense pseudohessian stores n^2 Hessian factors and pays O(n^2) work
