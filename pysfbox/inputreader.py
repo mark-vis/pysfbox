@@ -218,4 +218,167 @@ def _suggest(word, candidates):
     """A ' (did you mean ...?)' hint for a misspelled keyword value, or ''."""
     import difflib
     m = difflib.get_close_matches(word, sorted(candidates), n=1, cutoff=0.6)
+    if not m:
+        # prefix fallback: single-letter mon names (W, S, A) are the norm in
+        # SF inputs, and a spelled-out form ('Water' for W) is edit-distance
+        # far but prefix-obvious; prefer the longest prefix relative
+        pre = [c for c in candidates
+               if word.lower().startswith(c.lower())
+               or c.lower().startswith(word.lower())]
+        m = sorted(pre, key=len, reverse=True)[:1]
     return f" (did you mean '{m[0]}'?)" if m else ""
+
+
+# ---- input validation (the typo guard) ---------------------------------------
+# A misspelled parameter used to be SILENTLY ignored (Namics rejects unknown
+# properties; PySFBox's readers just returned their defaults) -- a typo'd chi
+# ran the system chi-free without a word. The runner validates the
+# accumulated settings once per file and prints a warning per unrecognized
+# key/parameter, with a did-you-mean suggestion. WARNINGS, not errors, by
+# design: inputs written for the classic SFBox dialect legitimately carry
+# blocks PySFBox does not consume, and those files must keep running -- now
+# with a notification instead of silence.
+#
+# Maintenance contract: a new input keyword in any consumer must be added to
+# _KNOWN_PARAMS, or the clean sweep of tests/input_validation.py (every
+# repository input warns zero) fails.
+
+# every first-level keyword the package consumes (mesodyn/cleng/teng/micro/
+# bate are recognized and refused by System with their own message)
+_KNOWN_KEYS = {"lat", "mon", "mol", "sys", "newton", "output", "kal", "pro",
+               "dist", "var", "alias", "state", "reaction",
+               "mesodyn", "cleng", "teng", "micro", "bate"}
+
+# output-property specs: the param field is a mol/mon/sys name (open set;
+# unknown PROPERTIES already print NiN warnings at output time)
+_OPEN_KEYS = {"kal", "pro", "dist"}
+
+# parameters the package reads (or refuses with its own message), per
+# keyword: the consumer inventory of system.py / model.py / reactions.py /
+# runner.py / sfbz.py. chi_X is checked separately (its partner must be a
+# declared mon or state).
+_KNOWN_PARAMS = {
+    "lat": {"gradients", "Markov", "k_stiff", "FJC_choices", "n_layers",
+            "geometry", "lattice_type", "lowerbound", "upperbound",
+            "offset_first_layer", "lambda", "bondlength",
+            "n_layers_x", "n_layers_y", "n_layers_z",
+            "lowerbound_x", "lowerbound_y", "lowerbound_z",
+            "upperbound_x", "upperbound_y", "upperbound_z",
+            "theta_range", "phi_range", "stencil_full"},
+    "mon": {"freedom", "valence", "epsilon", "seg_size", "e.psi0/kT",
+            "frozen_range", "pinned_range"},
+    "mol": {"composition", "freedom", "phibulk", "n", "theta", "ring",
+            "dispersity", "distribution", "tail_tolerance", "Markov",
+            "k_stiff", "grafting", "graft_sites"},
+    "sys": {"constraint", "delta_range", "delta_range_units",
+            "delta_molecules", "phi_ratio", "initial_guess",
+            # the Namics characteristic function (kal sys : X), and
+            # compute_kJ0, which System refuses with a pointer
+            "X", "compute_kJ0"},
+    "newton": {"tolerance", "iterationlimit", "deltamax", "m",
+               "jfnk_maxit", "krylov_tol", "krylov_restart",
+               "jfnk_precond", "method", "engine",
+               "super_tolerance", "super_deltamax", "super_iterationlimit"},
+    "output": {"write_bounds",
+               # Namics' append switch: accepted, never read (a run always
+               # writes a fresh .kal; REFERENCE.md, output section)
+               "append",
+               # per output type, as in Namics (`write : false` = no
+               # file); also the .sfbz switch
+               "write",
+               # the .sfbz container only (sfbz.py); under any other
+               # output block validate_settings warns
+               "text", "compress"},
+    "var": {"scan", "search", "step", "steps", "end_value", "scale",
+            "extrapolate",
+            # the search targets: keep in step with runner._SYS_TARGETS /
+            # _MOL_TARGETS
+            "grand_potential", "free_energy", "Laplace_pressure",
+            "mu", "theta", "n", "phibulk"},
+    "alias": {"value"},
+    "state": {"mon", "valence", "alphabulk"},
+    "reaction": {"equation", "pK"},
+}
+
+# output parameters that only the `output : sfbz` block reads
+_SFBZ_ONLY_PARAMS = {"text", "compress"}
+
+# Namics parameters PySFBox deliberately accepts and ignores -- real input
+# files carry these, and they are not typos, so they stay SILENT:
+# save_memory (a Namics memory switch), sfbox's scan bookkeeping (integer
+# vs real is auto-detected, .pro files are numbered by step index), the
+# Namics verbosity/step and hessian-tuning knobs, output : DOS, and the
+# overflow_protection shim (log-domain propagation makes it always-on
+# here; REFERENCE.md documents that)
+_IGNORED_PARAMS = {
+    "mol": {"save_memory"},
+    "var": {"type", "output_name"},
+    "newton": {"e_info", "i_info", "s_info", "t_info", "deltamin",
+               "n_iterations_for_hessian", "min_accuracy_for_hessian",
+               "max_fr_reverse_direction"},
+    "output": {"DOS"},
+    "sys": {"overflow_protection"},
+}
+
+
+def _is_chi(param):
+    """(True, partner) for chi_X / chi-X / 'chi - X', else (False, param)."""
+    pk = param.replace(" ", "")
+    if pk.startswith("chi_") or pk.startswith("chi-"):
+        return True, pk[4:]
+    return False, pk
+
+
+def validate_settings(settings):
+    """Return a list of warning strings for input lines nobody will consume:
+    unknown first-level keywords, unrecognized parameters under known
+    keywords, and chi parameters naming a monomer/state that is never
+    declared (which would otherwise silently count as chi = 0). Purely
+    advisory -- never raises, never mutates settings."""
+    warnings = []
+    declared = {name for (k, name) in settings if k in ("mon", "state")}
+    declared_mols = {name for (k, name) in settings if k == "mol"}
+    for (key, name), params in settings.items():
+        if key not in _KNOWN_KEYS:
+            warnings.append(
+                f"unknown keyword '{key}' (in '{key} : {name} : ...'); the "
+                f"whole block is ignored{_suggest(key, _KNOWN_KEYS)}")
+            continue
+        if key in _OPEN_KEYS:
+            continue
+        known = _KNOWN_PARAMS.get(key, set())
+        ignored = _IGNORED_PARAMS.get(key, set())
+        chi_ok = key in ("mon", "state")
+        for p in params:
+            is_chi, partner = _is_chi(p)
+            if chi_ok and is_chi:
+                if partner in declared:
+                    pass
+                elif partner in declared_mols:
+                    # a real confusion seen in the wild: naming the MOLECULE
+                    # (the mol block) instead of the monomer(s) it is made of
+                    warnings.append(
+                        f"{key} : {name} : {p} names the MOLECULE "
+                        f"'{partner}', but chi couples monomers/states -- "
+                        f"use the segment name(s) from its composition; "
+                        f"this chi silently counts as 0")
+                else:
+                    warnings.append(
+                        f"{key} : {name} : {p} names '{partner}', which is "
+                        f"never declared as a mon or state -- this chi "
+                        f"silently counts as 0 (Namics rejects it)"
+                        f"{_suggest(partner, declared)}")
+                continue
+            if (key == "output" and name != "sfbz"
+                    and p in _SFBZ_ONLY_PARAMS):
+                warnings.append(
+                    f"output : {name} : '{p}' is read only under "
+                    f"'output : sfbz' (the .sfbz container) and is ignored "
+                    f"here")
+                continue
+            if p in known or p in ignored:
+                continue
+            warnings.append(
+                f"{key} : {name} : '{p}' is not a recognized parameter "
+                f"and is ignored{_suggest(p, known | ignored)}")
+    return warnings

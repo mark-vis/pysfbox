@@ -76,6 +76,8 @@ SKIP = {"polad.in", "Two_brushes_interactingSurfaceBC.in"}
 # guard scripts in this folder run as suite cases (exit 0 = PASS), with the
 # message printed on success: (script stem, message)
 GUARD_SCRIPTS = (("input_guards", "all guards raise"),
+                 ("input_validation",
+                  "typo guard: clean sweep, typos and chi partners warn"),
                  ("compare_guards", "all comparator verdicts as expected"),
                  ("message_guards", "console notes and search diagnostics "
                   "as expected"),
