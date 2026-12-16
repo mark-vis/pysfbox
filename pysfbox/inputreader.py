@@ -271,7 +271,7 @@ _KNOWN_PARAMS = {
             "dispersity", "distribution", "tail_tolerance", "Markov",
             "k_stiff", "grafting", "graft_sites"},
     "sys": {"constraint", "delta_range", "delta_range_units",
-            "delta_molecules", "phi_ratio", "initial_guess",
+            "delta_molecules", "phi_ratio", "initial_guess", "guess_inputfile",
             # the Namics characteristic function (kal sys : X), and
             # compute_kJ0, which System refuses with a pointer
             "X", "compute_kJ0"},
