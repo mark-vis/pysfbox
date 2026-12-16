@@ -244,7 +244,11 @@ solution satisfies — but where several solutions exist (a symmetry-broken slab
 vs the uniform root) the seed picks the branch. For self-assembling structures
 an analytic starting field helps:
 `sys : <name> : initial_guess : polymer_adsorption / membrane / micelle`
-(honored on the first calculation only, as in Namics). If the solver stalls,
+(honored on the first calculation only, as in Namics). `initial_guess : file`
+instead warm-starts from an external, previously converged φ(z) profile
+(`guess_inputfile`, a `.pro` file, possibly from a wholly separate
+calculation); see the System (`sys`) section below for the mechanism and its
+limitations (same grid only; geometry is not checked). If the solver stalls,
 lower `newton : … : deltamax` (the largest step it may take; default 0.1).
 
 **Live progress line.** When stderr is an interactive terminal, long
@@ -1455,7 +1459,8 @@ sys : NN : initial_guess : polymer_adsorption
 
 | param | values | default | meaning |
 |---|---|---|---|
-| `initial_guess` | `polymer_adsorption`, `membrane`, `micelle`, `previous_result`, `none` | `none` | starting potentials for the **first** calculation only |
+| `initial_guess` | `polymer_adsorption`, `membrane`, `micelle`, `file`, `previous_result`, `none` | `none` | starting potentials for the **first** calculation only |
+| `guess_inputfile` | a path to a `.pro` file | — | required with `initial_guess : file`; resolved relative to the `.in` file's own directory (not the process's working directory) when not absolute |
 | `overflow_protection` | `true` / `false` | (ignored) | accepted for Namics input compatibility, but a **no-op** — see below |
 | `constraint` | `delta`, `none` | (off) | pin an interface — see the delta-constraint subsection below; `none` RELEASES a constraint set in an earlier start (settings accumulate across starts, so this is the only way to switch one off inside a file); the field blocks stay warm and β is dropped. Regression `tests/delta_release.in` |
 | `delta_range` | `(z)` or `(z1);(z2);...` | — | the pinned site(s), required with `constraint : delta` |
@@ -1474,13 +1479,68 @@ like Namics: after the first solve the type resets to `previous_result`, and
 - `membrane` / `micelle` — `u = -log(1.8)` on the first `4*fjc` interior
   layers for segments that repel the solvent (`chi_solvent > 0.8`). If no such
   segment exists, a note is printed and the guess is a no-op (as in Namics).
+- `file` (PySFBox extension) — warm-start from an EXTERNAL, previously
+  converged φ(z) profile (`guess_inputfile`, a `.pro` file, possibly written
+  by an entirely separate calculation). Since the theory is self-consistent,
+  the full iteration state is reconstructed from the file with no
+  propagators: the interaction field `u_int` by the same local χ algebra the
+  residual uses every iteration; the incompressibility field α(z) in closed
+  form from one **monomeric** molecule's φ column (at a converged state
+  x_i = u_int,i + α for every species; the solvent is the preferred
+  reference, neutral states first); for charged systems ψ by solving the
+  Poisson equation at the φ-derived (fixed) charge density directly,
+  gauge-fixed to ψ = 0 at the far field; and with `constraint : delta`
+  active the source's `sys : <name> : beta` column seeds the β block (an
+  active pin cold-started at β = 0 is a needless jolt). Everything uses
+  **this calculation's own** χ/valence/bulk parameters — only the φ *shape*
+  is borrowed from the source, so a source run with different χ or
+  reservoir settings cannot leave a stale potential behind. With a floating
+  restricted molecule (whose bulk is unknown before a propagation) the
+  reference bulk is taken from the file's far-field site. Required `.pro`
+  columns: `mon : <name> : phi` for every non-frozen, stateless segment
+  (`mon : * : phi` covers all of them in one line) and
+  `mon : <name> : phi-<state>` for every state of every multistate segment
+  (no wildcard exists for per-state columns — list each). Species absent
+  from the file zero-seed; a note lists the matched columns and which
+  fields the seed reconstructed (u, α and its reference species, ψ, β). If
+  **no** column matches, a warning is printed and the calculation genuinely
+  cold-starts. If the seeded solve FAILS, the runner retries cold (x = 0);
+  when that retry lands on the uniform state of a molecule whose seed
+  profile was structured, it prints a WARNING naming the seed and the
+  molecules and repeats it in a summary line at the end of the file — the
+  row looks like a clean convergence but is almost certainly the trivial
+  root (u = 0 is an exact fixed point of restricted molecules in a
+  wall-free box); rerun with `newton : method : jfnk`, a smaller
+  `deltamax`, or a closer seed. Like every `initial_guess` it acts on the
+  first calculation only; declared in a later start it is ignored with a
+  note. **Limitations:**
+  - **Same grid only.** `n_layers`, `FJC_choices` and `offset_first_layer`
+    must match the source: the file's coordinate column is compared with
+    this lattice's (offset-inclusive) coordinates, and a mismatch raises,
+    naming a `write_bounds : true` source or an offset shift where it can
+    tell. No cross-grid interpolation.
+  - **Geometry is NOT checked.** A flat and a spherical profile with the
+    same layer count have identical coordinate columns, so seeding across
+    geometries does not raise; it hands the solver a wrong-shaped seed.
+    Use a source of the same geometry.
+  - **N-D lattices** (`gradients : 2/3`) are supported: the source is an
+    N-D `.pro` (`x`, `y`[, `z`] coordinate columns, one row per interior
+    cell in C order, as the N-D writer produces it), checked against this
+    lattice's cell centres (same `n_layers_*` and geometry).
+  - **Speed only, never correctness.** A `.pro` of the same system's
+    converged state reconstructs to a near-converged seed (the regressions
+    `tests/guess_from_pro.in`, `_charged.in`, `_weak.in` and
+    `tests/nd_guess_from_pro.in` resume in 0 to 4 iterations). For a
+    source with different parameters the seed is only as good as the
+    borrowed φ shape, like every initial guess.
+  Guards: `tests/guess_file_guards.py`.
 - `previous_result` / `none` (or omitted) — cold start (potentials from zero,
   or the warm-started previous solution inside a scan).
 - On N-D lattices (`gradients > 1`) the analytic guesses are skipped (the run
-  cold-starts; scans still warm-start).
-- **Raises `NotImplementedError`:** any other value — in particular reading a
-  guess **from a file**, and `membrane_torus`. Message names the supported
-  set and points at "the C++ Namics".
+  cold-starts; scans still warm-start); `file` is honored.
+- **Raises `NotImplementedError`:** any other value, in particular
+  `membrane_torus`. Message names the supported set and points at "the C++
+  Namics".
 
 **`overflow_protection`.** PySFBox uses log-domain / renormalised propagation
 everywhere (long and strongly-adsorbing chains cannot overflow), so no overflow

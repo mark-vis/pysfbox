@@ -227,8 +227,10 @@ byte for byte. Details: REFERENCE.md, "The `.sfbz` container"; module
 - **sys**: `initial_guess` — `polymer_adsorption` / `membrane` / `micelle`
   analytic starting potentials (the Namics formulas, e.g. u = −λ·χ at
   solid-adjacent sites), honored on the first calculation only, exactly
-  like Namics; `previous_result`/`none` accepted; guess files and
-  `membrane_torus` raise a clear message.
+  like Namics; `previous_result`/`none` accepted; `file` (with
+  `guess_inputfile`, a PySFBox extension) seeds the whole iteration state
+  from a converged `.pro` profile of the same grid (see REFERENCE.md);
+  `membrane_torus` raises a clear message.
 - **Solver**: the Namics pseudohessian quasi-Newton (a licensed Python
   translation of `sfnewton.cpp`) as primary, with Anderson-accelerated
   Picard and rescue stages as fallbacks (reads `newton : ... :
@@ -272,7 +274,8 @@ Full-Namics features that this release does not implement raise a clear
 `NotImplementedError` naming the feature, rather than silently producing
 wrong numbers — so an input either runs correctly or tells you exactly what
 it needs. Currently outside scope: ring and asymmetric-dendrimer
-architectures, initial-guess files, and mesodyn/cleng/teng/micro/bate calculations.
+architectures, the `membrane_torus` initial guess, and
+mesodyn/cleng/teng/micro/bate calculations.
 
 The **one-gradient** path (planar / cylindrical / spherical, including
 `FJC_choices` refinement) covers the full feature set above. The **two- and

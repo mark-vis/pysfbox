@@ -98,7 +98,9 @@ GUARD_SCRIPTS = (("input_guards", "all guards raise"),
                   "quenched grafting == annealed / enumeration / 1-D, "
                   "gates"),
                  ("nd_tree_anchors",
-                  "branched molecules on N-D == 1-D, mass balance"))
+                  "branched molecules on N-D == 1-D, mass balance"),
+                 ("guess_file_guards",
+                  "initial_guess : file seeds, refusals, cold fallback"))
 
 
 def _field(v, strings):
@@ -182,12 +184,20 @@ def run_case(in_name):
     # Namics-numbered `.pro` (`<stem>_<j>.pro` / `<stem>_<start>_<j>.pro`). The
     # `_<digit>` guard stops a sibling case whose stem merely PREFIXES this one
     # (e.g. charged_sphere_fjc.pro vs charged_sphere.in) from being claimed.
+    # `<stem>.seed.*` is excluded here -- that's an INPUT fixture (a
+    # precomputed .pro a `guess_inputfile` line reads), not an output to
+    # compare; see the copy-in step below.
     refs = sorted(p for p in glob.glob(os.path.join(HERE, stem + "*"))
                   if os.path.basename(p) != in_name
+                  and ".seed." not in os.path.basename(p)
                   and (os.path.basename(p).startswith(stem + ".")
                        or re.match(re.escape(stem) + r"_\d", os.path.basename(p))))
     with tempfile.TemporaryDirectory() as tmp:
         shutil.copy(os.path.join(HERE, in_name), tmp)
+        # input fixtures a `guess_inputfile` line may read (committed like a
+        # reference, but consumed BEFORE the run rather than compared after)
+        for fx in glob.glob(os.path.join(HERE, stem + ".seed.*")):
+            shutil.copy(fx, tmp)
         if in_name in EXPECT_FAIL or in_name in CAP_ITERLIMIT:
             # cap the input's iterationlimit so Anderson bows out quickly (the
             # pseudohessian rescue then does the work / graceful failure shows)

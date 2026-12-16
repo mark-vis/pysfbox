@@ -11,7 +11,7 @@ from .inputreader import (_copy, _suggest, get_blocks, last, parse_bool,
 from .output import (collect_kal, collect_pro, dist_path, kal_path, pro_path,
                      open_kal, write_dist, write_kal_row, write_pro)
 from .model import AmountDomainError
-from .system import InputAuditError, System, _layer_count
+from .system import InputAuditError, System, _layer_count, _sys_last
 
 
 def _reset_file_notes():
@@ -1419,6 +1419,9 @@ def _run_file(path, verbose, opened):
     for settings in calculations:
         sfbz.options(settings)  # a bad output : sfbz flag raises upfront
     base = os.path.splitext(path)[0]
+    # file-path keywords ('guess_inputfile') resolve next to the .in file,
+    # like the output files, not against the process CWD
+    base_dir = os.path.dirname(os.path.abspath(path))
     system = None
     n_starts = len(calculations)
 
@@ -1448,6 +1451,10 @@ def _run_file(path, verbose, opened):
     x_scan_prev = None          # solution of the step before x_prev, same scan
     search_carry = {}           # search tuple -> root found in a prior start
     structure_prev = {}         # mol name -> max|phi - phibulk| of last state
+    seed_uniform = []           # starts a cold retry after a failed file
+    #                             seed left on the uniform root (summary)
+    first_guess_kind = None     # sys initial_guess of the first calculation
+    late_guess_noted = False    # the 'later-start seed ignored' note, once
     # ONE .kal column list for the whole file, from the final accumulated
     # settings (Namics loads every kal line of the input into one table:
     # oracle-checked 7 Oct 2026, a column declared in start 2 is filled in
@@ -1517,6 +1524,8 @@ def _run_file(path, verbose, opened):
             else:
                 tag = ""
 
+            cold_retry = [False]      # set when _solve_with retries cold
+
             def _solve_with(built, seed, warm_started):
                 """Solve an already-built System from `seed`, retrying once
                 from the previous converged solution if a fancy seed fails.
@@ -1559,11 +1568,12 @@ def _run_file(path, verbose, opened):
                     # warm_start only for a real previous solution: a cold
                     # retry flagged warm would run the JFNK root finder
                     # cold under method : jfnk-warm
+                    cold_retry[0] = cold_retry[0] or fb is None
                     return built.solve(x0=fb, warm_start=fb is not None,
                                        **newton)
 
             system_prev_step = system     # previous step's/start's System
-            system = System(settings)
+            system = System(settings, base_dir=base_dir)
             # the warm seed (`_warm_seed`): x_prev reused when nothing
             # structural changed, else remapped / copied by name / cold
             # with a printed note. Within one var scan, from the third step
@@ -1578,10 +1588,29 @@ def _run_file(path, verbose, opened):
             # solution); captured BEFORE the analytic initial_guess seed,
             # which is a cold start
             warm_started = seed is not None
+            seed_struct = {}
+            guess_kind = _sys_last(system.settings, "initial_guess")
+            if start_i == 1 and subl == 0:
+                first_guess_kind = guess_kind
+            elif (subl == 0 and not late_guess_noted
+                  and guess_kind == "file"
+                  and guess_kind != first_guess_kind):
+                # Namics semantics: initial_guess acts on the first
+                # calculation only, so a seed declared in a later start is
+                # ignored -- say so instead of silently warm-starting
+                print(f"start {start_i}{tag}: note: 'sys : initial_guess : "
+                      f"{guess_kind}' declared after the first calculation "
+                      "is ignored (initial_guess acts on the first "
+                      "calculation only, as in Namics); this start "
+                      "warm-starts from the previous one. Seed it in its "
+                      "own input instead.")
+                late_guess_noted = True
             if seed is None and start_i == 1 and subl == 0:
                 # analytic initial guess (sys : initial_guess : ...), applied
                 # to the first calculation only, exactly like Namics
                 seed = system.initial_guess()
+                if seed is not None and guess_kind == "file":
+                    seed_struct = _seed_structure(system)
 
             if search is None:
                 try:
@@ -1599,7 +1628,7 @@ def _run_file(path, verbose, opened):
 
                 def resid(X):
                     _set_search(settings, search, X)
-                    built = System(settings)
+                    built = System(settings, base_dir=base_dir)
                     # after the first, warm[0] is the previous search iterate
                     # (a continuation)
                     xx, itc, errc = _solve_with(
@@ -1636,9 +1665,21 @@ def _run_file(path, verbose, opened):
                                   + (1 - system.ksam) - 1).max()
                 print(f"start {start_i}{tag}: converged in {it} iterations, "
                       f"max|g| = {err:.1e}, max|phi_T-1| = {phit_dev:.1e}")
+            flat_after_seed = []
             for mname, mm in system.molecules.items():
                 mdev = float(np.abs(mm.phi[system.lat.interior]
                                     - mm.phibulk).max())
+                if (cold_retry[0] and mdev < 1e-6
+                        and seed_struct.get(mname, 0.0) > 1e-3):
+                    # a failed FILE seed retried cold onto the uniform root
+                    # of the first calculation: structure_prev is still
+                    # empty there, so the note below never fires and the
+                    # row would read as a clean 1-iteration convergence;
+                    # reported once below
+                    flat_after_seed.append(
+                        f"{mname} {seed_struct[mname]:.2g} -> {mdev:.0e}")
+                    structure_prev[mname] = mdev
+                    continue
                 if (mm.freedom == "restricted" and mdev < 1e-6
                         and structure_prev.get(mname, 0.0) > 1e-3):
                     # the uniform state of a restricted molecule in a box
@@ -1656,6 +1697,18 @@ def _run_file(path, verbose, opened):
                           "('sys : initial_guess' acts on the first "
                           "calculation only).")
                 structure_prev[mname] = mdev
+            if flat_after_seed:
+                gname = _sys_last(system.settings, "guess_inputfile")
+                print(f"start {start_i}{tag}: WARNING the file seed "
+                      f"({gname}) was structured, but the state after the "
+                      "COLD retry is uniform (phi range in the seed -> "
+                      "max|phi - phibulk| now: "
+                      + ", ".join(flat_after_seed) + ") -- almost certainly "
+                      "the trivial root, not the answer. Try the seed with "
+                      "'newton : method : jfnk' (not jfnk-warm, which stays "
+                      "inert on a first solve), a smaller deltamax, or a "
+                      "seed closer to this system.")
+                seed_uniform.append(f"start {start_i}{tag}")
             # delta-constraint naming trap: phi_ratio pins a DIFFERENCE;
             # when the converged mask is not binary the declared value is
             # NOT the local ratio there -- name it (once per start)
@@ -1670,5 +1723,31 @@ def _run_file(path, verbose, opened):
             if dist_specs:
                 write_dist(dist_path(base, n_starts, start_i, subl, has_var),
                            dist_specs, system)
+    if seed_uniform:
+        print(f"WARNING {path}: {len(seed_uniform)} calculation(s) landed on "
+              "the uniform root after a failed file seed: "
+              + ", ".join(seed_uniform) + " (see the warnings above; the "
+              "output rows of those calculations are most likely not the "
+              "intended state)")
     outputs.close()
     return system
+
+
+def _seed_structure(system):
+    """Per molecule: the largest interior phi range among its segment
+    types in a file seed just applied by `System.initial_guess` (states
+    summed) -- the 'structured before' reference that the uniform-root
+    check needs on the first calculation, where no previous state exists."""
+    iv = np.asarray(system.lat.interior, dtype=bool).ravel()
+    out = {}
+    for mname, mm in system.molecules.items():
+        r = 0.0
+        for s in {id(s): s for s in mm.seq}.values():
+            if s.freedom == "frozen":
+                continue
+            phi = sum(st.phi for st in s.states) if s.states else s.phi
+            phi = np.asarray(phi, dtype=float).ravel()[iv]
+            if phi.size:
+                r = max(r, float(phi.max() - phi.min()))
+        out[mname] = r
+    return out

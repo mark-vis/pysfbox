@@ -231,3 +231,24 @@ def write_pro_text(fp, labels, axes, values):
         row = [f"{cc[i]:e}" for cc in coord_cols]
         row += [f"{vc[i]:.20g}" for vc in val_cols]
         fp.write("\t".join(row) + "\n")
+
+
+def read_pro(path):
+    """Inverse of write_pro (PySFBox extension, for
+    'sys : initial_guess : file'): returns (coord, columns) where coord is
+    the x column (1-gradient: the physical coordinate offset + z_phys) or
+    the (rows, gradients) coordinate array (N-D), and columns is
+    {'key:name:prop': array}. Header columns without a ':' are the
+    coordinate columns ('x', or 'x','y'[,'z'])."""
+    with open(path) as fp:
+        header = fp.readline().rstrip("\n").split("\t")
+        rows = [ln.rstrip("\n").split("\t") for ln in fp if ln.strip()]
+    n_coord = sum(1 for h in header if ":" not in h)
+    labels = header[n_coord:]
+    data = np.array(rows, dtype=float)
+    # 1-gradient: coord is the x column; N-D: coord is the (rows, gradients)
+    # array of cell-centre coordinates, one row per interior cell in C
+    # order -- exactly what the N-D writer writes
+    coord = data[:, 0] if n_coord == 1 else data[:, :n_coord]
+    columns = {lab: data[:, n_coord + j] for j, lab in enumerate(labels)}
+    return coord, columns

@@ -1,0 +1,54 @@
+// Regression for `sys : initial_guess : file` (PySFBox extension, neutral
+// case): warm-starts from an EXTERNAL, previously-converged phi(z) profile
+// (guess_from_pro.seed.pro, generated from this exact physics) instead of
+// copying raw potentials. system.initial_guess() reconstructs u from phi
+// via _chi_u_int (pure local chi algebra -- the theory is self-consistent,
+// so u_int follows from phi with no propagators needed). Same physics as
+// adsorption_small.in (so the seed is an exact match, not merely
+// compatible); the regression checks convergence to the SAME fixed point
+// as the plain cold start (adsorption_small's own reference), which is the
+// only thing an initial guess is allowed to affect.
+//
+// SPEED HISTORY: the first cut (30 Jul 2026) reconstructed only u_int and
+// was a 9x SLOWDOWN here (cold 33 its vs seeded 306) -- the seed set the
+// incompressibility gauge alpha(z) := 0, a poor starting point at a
+// chi_Si = -6 wall. The 4-5 Aug 2026 completion reconstructs alpha from
+// the solvent column in closed form (System._guess_alpha), and this case
+// now resumes in 0 ITERATIONS: the seed of a same-system converged .pro
+// IS the converged state (guarded by the near-converged check in
+// tests/guess_file_guards.py). The regression's contract is
+// unchanged either way: the same fixed point as a cold start --
+// correctness, not speed, is what an initial guess must preserve.
+lat : NN : n_layers : 100
+lat : NN : lattice_type : simple_cubic
+lat : NN : geometry : planar
+lat : NN : gradients : 1
+
+mon : Si : freedom : frozen
+mon : Si : frozen_range : 1;1
+mon : A : freedom : free
+mon : W : freedom : free
+mon : A : chi_Si : -6
+
+mol : water : composition : (W)1
+mol : water : freedom : solvent
+
+mol : pol : composition : (A)200
+mol : pol : freedom : free
+mol : pol : phibulk : 1e-4
+
+sys : NN : initial_guess : file
+sys : NN : guess_inputfile : guess_from_pro.seed.pro
+
+output : pro : append : true
+pro : mol : pol : phi
+pro : mol : water : phi
+
+kal : mol : pol : theta_exc
+kal : sys : NN : grand_potential
+kal : sys : NN : iterations
+
+newton : isaac : deltamax : 0.1
+newton : isaac : iterationlimit : 5000
+
+start
